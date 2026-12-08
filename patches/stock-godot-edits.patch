@@ -1,0 +1,37 @@
+diff -ruN a/drivers/SCsub b/drivers/SCsub
+--- a/drivers/SCsub	2026-12-07 00:28:05.800045085 -0600
++++ b/drivers/SCsub	2026-12-07 00:28:05.802058783 -0600
+@@ -23,7 +23,9 @@
+ SConscript("winmidi/SCsub")
+ 
+ # Graphics drivers
+-if env["platform"] != "server":
++if env["platform"] == "sf3500":
++    SConscript("sw/SCsub")
++elif env["platform"] != "server":
+     SConscript("gles3/SCsub")
+     SConscript("gles2/SCsub")
+     SConscript("gles_common/SCsub")
+diff -ruN a/platform/server/detect.py b/platform/server/detect.py
+--- a/platform/server/detect.py	2026-12-07 00:28:05.809386173 -0600
++++ b/platform/server/detect.py	2026-12-07 00:28:05.811399671 -0600
+@@ -242,6 +242,7 @@
+         env.Append(LINKFLAGS=["-framework", "Cocoa", "-framework", "Carbon", "-lz", "-framework", "IOKit"])
+ 
+     env.Append(LIBS=["pthread"])
++    env.Append(LIBS=["atomic"])
+ 
+     if platform.system() == "Linux":
+         env.Append(LIBS=["dl"])
+diff -ruN a/SConstruct b/SConstruct
+--- a/SConstruct	2026-12-07 00:28:05.791112062 -0600
++++ b/SConstruct	2026-12-07 00:28:05.793066838 -0600
+@@ -608,7 +608,7 @@
+     if not env["verbose"]:
+         methods.no_verbose(sys, env)
+ 
+-    if not env["platform"] == "server":  # FIXME: detect GLES3
++    if env["platform"] not in ("server", "sf3500"):  # FIXME: detect GLES3
+         env.Append(
+             BUILDERS={
+                 "GLES3_GLSL": env.Builder(

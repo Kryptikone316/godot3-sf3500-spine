@@ -1,0 +1,13 @@
+/godot/
+/dl/
+/build-tools/
+/package/
+__pycache__/
+# game files are never part of the source repository
+*.pck
+*.x86_64
+/gamedata/
+*.zip
+# diagnostics output
+/testproj/capture/
+*.bin

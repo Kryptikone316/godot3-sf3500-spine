@@ -1,0 +1,14 @@
+#!/usr/bin/env python
+
+Import("env")
+
+common_sf3500 = [
+    "os_sf3500.cpp",
+    "audio_driver_sf3500.cpp",
+    "launcher_menu.cpp",
+    "glue/hwdisp.cpp",
+    "glue/hwaudio.cpp",
+    "glue/joykey.cpp",
+]
+
+prog = env.add_program("#bin/godot_sf3500", ["godot_sf3500.cpp"] + common_sf3500)

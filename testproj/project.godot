@@ -1,0 +1,16 @@
+config_version=4
+
+[application]
+config/name="barstest"
+run/main_scene="res://main.tscn"
+
+[display]
+window/size/width=160
+window/size/height=144
+window/stretch/mode="viewport"
+window/stretch/aspect="keep"
+
+[rendering]
+quality/driver/driver_name="GLES2"
+quality/2d/use_pixel_snap=true
+environment/default_clear_color=Color( 0.133333, 0.137255, 0.133333, 1 )
