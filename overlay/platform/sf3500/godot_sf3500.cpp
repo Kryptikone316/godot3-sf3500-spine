@@ -28,9 +28,13 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                */
 /*************************************************************************/
 
+#include "core/project_settings.h"
+#include "core/translation.h"
 #include "main/main.h"
+#include "fpu.h"
 #include "launcher_menu.h"
 #include "os_sf3500.h"
+#include "profiler.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -66,7 +70,37 @@ static void _crash(int sig, siginfo_t *si, void *ctx) {
 	_exit(139);
 }
 
+// text.ini next to the program (optional): replacements for on-screen text, such as hints that name keyboard keys.
+// One per line, "original => replacement", \n for a line break (either kind matches); otherwise the match is exact. They are handed to
+// Godot's translation system: labels show the new text while the game file and its scripts keep the original.
+static void _load_text() {
+	FILE *f = fopen("text.ini", "r");
+	if (!f) return;
+	Ref<Translation> translation;
+	translation.instance();
+	translation->set_locale(TranslationServer::get_singleton()->get_locale());
+	char line[512];
+	int count = 0;
+	while (fgets(line, sizeof(line), f)) {
+		String l;
+		l.parse_utf8(line);
+		l = l.strip_edges();
+		int at = l.find("=>");
+		if (l.begins_with("#") || at <= 0) continue;
+		String from = l.substr(0, at).strip_edges().replace("\\n", "\n");
+		String to = l.substr(at + 2, l.length() - at - 2).strip_edges().replace("\\n", "\n");
+		translation->add_message(from, to);
+		if (from.find("\n") >= 0) translation->add_message(from.replace("\n", "\r\n"), to); // scenes saved on Windows
+		count++;
+	}
+	fclose(f);
+	if (count) TranslationServer::get_singleton()->add_translation(translation);
+	fprintf(stderr, "pt: text.ini: %d replacements\n", count);
+}
+
 int main(int argc, char *argv[]) {
+
+	pt_flush_denormals(); // threads started later inherit it
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
@@ -81,10 +115,13 @@ int main(int argc, char *argv[]) {
 	setvbuf(stderr, NULL, _IONBF, 0);
 
 	// On the device a settings screen (display mode, sound) comes first when a game file is being started.
-	bool launching = false;
-	for (int i = 1; i < argc; i++)
-		if (!strcmp(argv[i], "--main-pack")) launching = true;
-	if (launching && !pt_launcher_menu()) return 0;
+	const char *pck = NULL;
+	for (int i = 1; i + 1 < argc; i++)
+		if (!strcmp(argv[i], "--main-pack")) pck = argv[i + 1];
+	if (pck && !pt_launcher_menu(pck)) return 0;
+
+	pt_mark("start (settings screen closed)");
+	pt_profile_start();
 
 	OS_SF3500 os;
 
@@ -92,6 +129,12 @@ int main(int argc, char *argv[]) {
 	if (err != OK)
 		return 255;
 
+	_load_text(); // before the first scene is made
+	// This build has no 3D, but a project's default environment is still loaded, and the usual one holds a procedural
+	// sky: half a million pixels of floating point work on the first frame, for something that can never be seen.
+	ProjectSettings::get_singleton()->set("rendering/environment/default_environment", "");
+
+	pt_mark("engine set up");
 	if (Main::start())
 		os.run(); // it is actually the OS that decides how to run
 	Main::cleanup();

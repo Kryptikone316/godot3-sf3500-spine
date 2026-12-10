@@ -1,5 +1,7 @@
 #include "rasterizer_sw.h"
+#include "sw_screen_effects.h"
 
+#include "core/local_vector.h"
 #include "core/math/math_funcs.h"
 #include "core/os/os.h"
 #include "core/version.h"
@@ -30,8 +32,10 @@ struct SWTexture : public RID_Data {
 	uint32_t *px; // RGBA8 copy, built on first use
 	bool dirty;
 	SWRenderTarget *rt; // set when this texture is the colour of a render target
+	uint32_t stamp; // new value every time the contents change (what is drawn with it must then be redrawn)
 
 	SWTexture() {
+		stamp = 0;
 		width = height = 0;
 		flags = 0;
 		format = Image::FORMAT_RGBA8;
@@ -65,6 +69,7 @@ struct SWRenderTarget : public RID_Data {
 	}
 };
 
+static uint32_t g_tex_stamp = 0;
 static uint64_t g_perf_tex_us = 0;
 static uint32_t g_perf_tex_n = 0;
 
@@ -168,6 +173,7 @@ void RasterizerStorageSW::texture_allocate(RID p_texture, int p_width, int p_hei
 	t->image = Ref<Image>(memnew(Image));
 	t->image->create(p_width, p_height, false, p_format);
 	t->dirty = true;
+	t->stamp = ++g_tex_stamp;
 }
 
 void RasterizerStorageSW::texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level) {
@@ -179,6 +185,7 @@ void RasterizerStorageSW::texture_set_data(RID p_texture, const Ref<Image> &p_im
 	t->format = p_image->get_format();
 	t->image = p_image; // no copy: the image is only read, and again whenever it is set again
 	t->dirty = true;
+	t->stamp = ++g_tex_stamp;
 }
 
 void RasterizerStorageSW::texture_set_data_partial(RID p_texture, const Ref<Image> &p_image, int src_x, int src_y, int src_w, int src_h, int dst_x, int dst_y, int p_dst_mip, int p_level) {
@@ -189,6 +196,7 @@ void RasterizerStorageSW::texture_set_data_partial(RID p_texture, const Ref<Imag
 	ERR_FAIL_COND(t->format != p_image->get_format());
 	t->image->blit_rect(p_image, Rect2(src_x, src_y, src_w, src_h), Vector2(dst_x, dst_y));
 	t->dirty = true;
+	t->stamp = ++g_tex_stamp;
 }
 
 Ref<Image> RasterizerStorageSW::texture_get_data(RID p_texture, int p_level) const {
@@ -244,6 +252,70 @@ void RasterizerStorageSW::texture_set_size_override(RID p_texture, int p_width, 
 
 Size2 RasterizerStorageSW::texture_size_with_proxy(RID p_texture) const {
 	return Size2(texture_get_width(p_texture), texture_get_height(p_texture));
+}
+
+/* ---------------- shaders / materials (not run, only classified) ---------------- */
+
+RID RasterizerStorageSW::shader_create() {
+	SWShader *s = memnew(SWShader);
+	return sw_shader_owner.make_rid(s);
+}
+
+void RasterizerStorageSW::shader_set_code(RID p_shader, const String &p_code) {
+	SWShader *s = sw_shader_owner.getornull(p_shader);
+	ERR_FAIL_COND(!s);
+	s->code = p_code;
+	s->kind = 0;
+	if (p_code.find("light_only") >= 0) s->kind |= SW_SHADER_LIGHT_ONLY;
+	if (p_code.find("SCREEN_TEXTURE") >= 0) s->kind |= SW_SHADER_READS_SCREEN;
+}
+
+String RasterizerStorageSW::shader_get_code(RID p_shader) const {
+	SWShader *s = sw_shader_owner.getornull(p_shader);
+	ERR_FAIL_COND_V(!s, String());
+	return s->code;
+}
+
+RID RasterizerStorageSW::material_create() {
+	SWMaterial *m = memnew(SWMaterial);
+	return sw_material_owner.make_rid(m);
+}
+
+void RasterizerStorageSW::material_set_shader(RID p_material, RID p_shader) {
+	SWMaterial *m = sw_material_owner.getornull(p_material);
+	ERR_FAIL_COND(!m);
+	m->shader = p_shader;
+}
+
+RID RasterizerStorageSW::material_get_shader(RID p_material) const {
+	SWMaterial *m = sw_material_owner.getornull(p_material);
+	ERR_FAIL_COND_V(!m, RID());
+	return m->shader;
+}
+
+void RasterizerStorageSW::material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
+	SWMaterial *m = sw_material_owner.getornull(p_material);
+	ERR_FAIL_COND(!m);
+	if (p_value.get_type() == Variant::NIL) {
+		m->params.erase(p_param);
+	} else {
+		m->params[p_param] = p_value;
+	}
+}
+
+Variant RasterizerStorageSW::material_get_param(RID p_material, const StringName &p_param) const {
+	SWMaterial *m = sw_material_owner.getornull(p_material);
+	ERR_FAIL_COND_V(!m, Variant());
+	const Map<StringName, Variant>::Element *E = m->params.find(p_param);
+	return E ? E->get() : Variant();
+}
+
+int RasterizerStorageSW::material_kind(RID p_material) const {
+	if (!p_material.is_valid()) return 0;
+	SWMaterial *m = sw_material_owner.getornull(p_material);
+	if (!m || !m->shader.is_valid()) return 0;
+	SWShader *s = sw_shader_owner.getornull(m->shader);
+	return s ? s->kind : 0;
 }
 
 /* ---------------- meshes (2D) ---------------- */
@@ -332,7 +404,18 @@ void RasterizerStorageSW::mesh_add_surface(RID p_mesh, uint32_t p_format, VS::Pr
 		s.indices.resize(p_vertex_count);
 		for (int i = 0; i < p_vertex_count; i++) s.indices.write[i] = i;
 	}
+	for (int i = 0; i < s.vertices.size(); i++) {
+		if (i == 0 && m->surfaces.size() == 0) m->bounds = Rect2(s.vertices[0], Size2());
+		else m->bounds.expand_to(s.vertices[i]);
+	}
 	m->surfaces.push_back(s);
+}
+
+void RasterizerStorageSW::mesh_clear(RID p_mesh) {
+	SWMesh *m = sw_mesh_owner.getornull(p_mesh);
+	ERR_FAIL_COND(!m);
+	m->surfaces.clear();
+	m->bounds = Rect2();
 }
 
 RID RasterizerStorageSW::multimesh_create() {
@@ -541,6 +624,14 @@ bool RasterizerStorageSW::free(RID p_rid) {
 		SWMultiMesh *m = sw_multimesh_owner.get(p_rid);
 		sw_multimesh_owner.free(p_rid);
 		memdelete(m);
+	} else if (sw_shader_owner.owns(p_rid)) {
+		SWShader *s = sw_shader_owner.get(p_rid);
+		sw_shader_owner.free(p_rid);
+		memdelete(s);
+	} else if (sw_material_owner.owns(p_rid)) {
+		SWMaterial *m = sw_material_owner.get(p_rid);
+		sw_material_owner.free(p_rid);
+		memdelete(m);
 	} else {
 		return false;
 	}
@@ -609,6 +700,22 @@ static _FORCE_INLINE_ uint32_t _blend(uint32_t dst, int sr, int sg, int sb, int 
 	return PX_MAKE(DIV255(tr), DIV255(tg), DIV255(tb), a);
 }
 
+/* one colour with a constant alpha over a span of an opaque target: the same result as _blend() for every pixel, with
+ * red and blue worked out together in one multiply (large see-through shapes: light cones, dimming panels) */
+static _FORCE_INLINE_ void _blend_span(uint32_t *p, uint32_t *end, int sr, int sg, int sb, int sa) {
+	uint32_t src_rb = (uint32_t)(sr * sa + 128) | ((uint32_t)(sb * sa + 128) << 16);
+	uint32_t src_g = sg * sa + 128;
+	uint32_t ia = 255 - sa;
+	for (; p < end; p++) {
+		uint32_t d = *p;
+		uint32_t rb = src_rb + (d & 0x00ff00ffu) * ia;
+		uint32_t g = src_g + ((d >> 8) & 255) * ia;
+		rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+		g = (g + (g >> 8)) >> 8;
+		*p = (d & 0xff000000u) | rb | (g << 8);
+	}
+}
+
 static _FORCE_INLINE_ int _clamp255(float f) {
 	int v = (int)(f * 255.0f + 0.5f);
 	return v < 0 ? 0 : (v > 255 ? 255 : v);
@@ -643,6 +750,7 @@ struct Draw {
 	int tw, th;
 	bool wrap;
 	bool no_fast = false; // self test: force the general path
+	const uint64_t *mask = NULL; // triangles only: bit per 16-pixel column to draw, one word per 16 rows
 
 	void set_texture(SWTexture *t, bool p_wrap) {
 		tex = t;
@@ -677,7 +785,68 @@ struct Draw {
 	 * Scanline version: per row the covered span is found from the edge equations (and made exact with the same
 	 * per-pixel test the reference uses at both ends), colour and uv run along the row as plane equations, and a flat
 	 * opaque colour is written with plain stores. */
+	/* one stretch [xs, xe) of row y of a triangle */
+	_FORCE_INLINE_ void span(int y, int xs, int xe, bool flat, int fr, int fg, int fb, int fa, const float (*pl)[3]) {
+		float py = y + 0.5f;
+		uint32_t *row = pix + (size_t)y * w;
+		if (flat) {
+			if (fa >= 255 && !transparent) {
+				uint32_t rgb = PX_MAKE(fr, fg, fb, 0);
+				for (int x = xs; x < xe; x++) row[x] = (row[x] & 0xff000000u) | rgb;
+			} else if (!transparent) {
+				_blend_span(row + xs, row + xe, fr, fg, fb, fa);
+			} else {
+				for (int x = xs; x < xe; x++) row[x] = _blend(row[x], fr, fg, fb, fa, transparent);
+			}
+			return;
+		}
+		// Every value is worked out from the pixel's own position, not added up along the row: the result must not depend on
+		// where a stretch starts, or a redrawn part of a shape could differ from the rest of it by a texel.
+		float cr0 = pl[0][1] * py + pl[0][2];
+		float cg0 = pl[1][1] * py + pl[1][2];
+		float cb0 = pl[2][1] * py + pl[2][2];
+		float ca0 = pl[3][1] * py + pl[3][2];
+		float u0 = pl[4][1] * py + pl[4][2];
+		float v0 = pl[5][1] * py + pl[5][2];
+		float px = xs + 0.5f;
+		for (int x = xs; x < xe; x++, px += 1.0f) {
+			float cr = cr0 + pl[0][0] * px, cg = cg0 + pl[1][0] * px, cb = cb0 + pl[2][0] * px, ca = ca0 + pl[3][0] * px;
+			int sr, sg, sb, sa;
+			if (tpx) {
+				uint32_t t = sample(u0 + pl[4][0] * px, v0 + pl[5][0] * px);
+				sr = (int)(PX_R(t) * cr + 0.5f);
+				sg = (int)(PX_G(t) * cg + 0.5f);
+				sb = (int)(PX_B(t) * cb + 0.5f);
+				sa = (int)(PX_A(t) * ca + 0.5f);
+			} else {
+				sr = _clamp255(cr);
+				sg = _clamp255(cg);
+				sb = _clamp255(cb);
+				sa = _clamp255(ca);
+			}
+			if (sr > 255) sr = 255;
+			if (sg > 255) sg = 255;
+			if (sb > 255) sb = 255;
+			if (sa > 255) sa = 255;
+			if (sr < 0) sr = 0;
+			if (sg < 0) sg = 0;
+			if (sb < 0) sb = 0;
+			if (sa < 0) sa = 0;
+			row[x] = _blend(row[x], sr, sg, sb, sa, transparent);
+		}
+	}
+
 	void triangle(const SWVertex &a, const SWVertex &b, const SWVertex &c) {
+		if (!g_perf_on) {
+			triangle_scan(a, b, c);
+			return;
+		}
+		uint64_t _t0 = OS::get_singleton()->get_ticks_usec();
+		triangle_scan(a, b, c);
+		g_perf.tri_us += OS::get_singleton()->get_ticks_usec() - _t0;
+	}
+
+	void triangle_scan(const SWVertex &a, const SWVertex &b, const SWVertex &c) {
 		if (!(a.ok && b.ok && c.ok)) return;
 		float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 		if (area == 0.0f) return;
@@ -781,52 +950,21 @@ struct Draw {
 #undef SW_COVERED
 			if (xs >= xe) continue;
 
-			uint32_t *row = pix + (size_t)y * w;
-			if (flat) {
-				if (fa >= 255 && !transparent) {
-					uint32_t rgb = PX_MAKE(fr, fg, fb, 0);
-					for (int x = xs; x < xe; x++) row[x] = (row[x] & 0xff000000u) | rgb;
-				} else {
-					for (int x = xs; x < xe; x++) row[x] = _blend(row[x], fr, fg, fb, fa, transparent);
-				}
+			if (!mask) {
+				span(y, xs, xe, flat, fr, fg, fb, fa, pl);
 				continue;
 			}
-			float px0 = xs + 0.5f;
-			float cr = pl[0][0] * px0 + pl[0][1] * py + pl[0][2];
-			float cg = pl[1][0] * px0 + pl[1][1] * py + pl[1][2];
-			float cb = pl[2][0] * px0 + pl[2][1] * py + pl[2][2];
-			float ca = pl[3][0] * px0 + pl[3][1] * py + pl[3][2];
-			float u = pl[4][0] * px0 + pl[4][1] * py + pl[4][2];
-			float v = pl[5][0] * px0 + pl[5][1] * py + pl[5][2];
-			for (int x = xs; x < xe; x++) {
-				int sr, sg, sb, sa;
-				if (tpx) {
-					uint32_t t = sample(u, v);
-					sr = (int)(PX_R(t) * cr + 0.5f);
-					sg = (int)(PX_G(t) * cg + 0.5f);
-					sb = (int)(PX_B(t) * cb + 0.5f);
-					sa = (int)(PX_A(t) * ca + 0.5f);
-				} else {
-					sr = _clamp255(cr);
-					sg = _clamp255(cg);
-					sb = _clamp255(cb);
-					sa = _clamp255(ca);
+			// only the columns that are being redrawn
+			uint64_t m = mask[y >> 4] >> (xs >> 4);
+			for (int tx = xs >> 4; m && (tx << 4) < xe; tx++, m >>= 1) {
+				if (!(m & 1)) continue;
+				int first = tx;
+				while (m & 2) {
+					m >>= 1;
+					tx++;
 				}
-				if (sr > 255) sr = 255;
-				if (sg > 255) sg = 255;
-				if (sb > 255) sb = 255;
-				if (sa > 255) sa = 255;
-				if (sr < 0) sr = 0;
-				if (sg < 0) sg = 0;
-				if (sb < 0) sb = 0;
-				if (sa < 0) sa = 0;
-				row[x] = _blend(row[x], sr, sg, sb, sa, transparent);
-				cr += pl[0][0];
-				cg += pl[1][0];
-				cb += pl[2][0];
-				ca += pl[3][0];
-				u += pl[4][0];
-				v += pl[5][0];
+				int from = MAX(xs, first << 4), to = MIN(xe, (tx + 1) << 4);
+				if (from < to) span(y, from, to, flat, fr, fg, fb, fa, pl);
 			}
 		}
 	}
@@ -939,6 +1077,8 @@ struct Draw {
 				uint32_t *row = pix + (size_t)y * w;
 				if (ma == 255) {
 					for (int x = cx0; x < cx1; x++) row[x] = transparent ? px : ((row[x] & 0xff000000u) | (px & 0x00ffffffu));
+				} else if (!transparent) {
+					_blend_span(row + cx0, row + cx1, mr, mg, mb, ma);
 				} else {
 					for (int x = cx0; x < cx1; x++) row[x] = _blend(row[x], mr, mg, mb, ma, transparent);
 				}
@@ -1230,22 +1370,634 @@ static void _draw_quad(Draw &d, const Transform2D &xf, const Rect2 &dst, const R
 	d.triangle(v[0], v[2], v[3]);
 }
 
+/* ---- "light only" items ----
+ * The lights that reach the item are first combined into one coverage mask (MIX blending of the same item over itself
+ * with alphas a1, a2 ... is the same as one blend with 1 - (1-a1)(1-a2)...), the item is drawn into a scratch buffer, and
+ * the scratch buffer is blended onto the target through the mask. Light textures are taken as white with an alpha shape;
+ * the light's colour tints the result. */
+struct SWLightMask {
+	uint8_t *mask = NULL;
+	uint32_t *scratch = NULL;
+	size_t size = 0;
+	Color tint;
+
+	void reserve(size_t p_n) {
+		if (p_n <= size) return;
+		if (mask) memfree(mask);
+		if (scratch) memfree(scratch);
+		size = p_n;
+		mask = (uint8_t *)memalloc(p_n);
+		scratch = (uint32_t *)memalloc(p_n * 4);
+	}
+
+	/* true if any pixel of `area` is lit */
+	bool build(RasterizerStorageSW *storage, const RasterizerCanvas::Item *ci, int p_z, RasterizerCanvas::Light *const *p_lights, int p_light_count, const SWClip &area, int w) {
+		for (int y = area.y0; y < area.y1; y++) memset(mask + (size_t)y * w + area.x0, 0, area.x1 - area.x0);
+		bool any = false;
+		for (int n = 0; n < p_light_count; n++) {
+			RasterizerCanvas::Light *l = p_lights[n];
+			if (l->mode != VS::CANVAS_LIGHT_MODE_MIX || !(ci->light_mask & l->item_mask) || p_z < l->z_min || p_z > l->z_max) continue;
+			SWTexture *t = storage->sw_texture_owner.getornull(l->texture);
+			if (!t) continue;
+			int tw, th;
+			const uint32_t *tpx = _tex_pixels(t, tw, th);
+			if (!tpx) continue;
+			int strength = _clamp255(l->color.a * l->energy);
+			if (!strength) continue;
+			Rect2 lr = l->xform_cache.xform(l->rect_cache);
+			int x0 = MAX(area.x0, _ifloor_t(lr.position.x)), x1 = MIN(area.x1, _ifloor_t(lr.position.x + lr.size.x) + 1);
+			int y0 = MAX(area.y0, _ifloor_t(lr.position.y)), y1 = MIN(area.y1, _ifloor_t(lr.position.y + lr.size.y) + 1);
+			if (x0 >= x1 || y0 >= y1) continue;
+			const Transform2D &m = l->light_shader_xform; // screen pixel -> 0..1 across the light texture
+			float dux = m.elements[0].x * tw, dvx = m.elements[0].y * th;
+			for (int y = y0; y < y1; y++) {
+				Vector2 start = m.xform(Vector2(x0 + 0.5f, y + 0.5f));
+				float u = start.x * tw, v = start.y * th;
+				uint8_t *row = mask + (size_t)y * w;
+				for (int x = x0; x < x1; x++, u += dux, v += dvx) {
+					if (!(u >= 0 && v >= 0 && u < tw && v < th)) continue;
+					int a = PX_A(tpx[(size_t)(int)v * tw + (int)u]);
+					if (!a) continue;
+					if (strength != 255) a = a * strength / 255;
+					int have = row[x];
+					row[x] = a >= 255 ? 255 : have + (255 - have) * a / 255;
+					any = true;
+				}
+			}
+			tint = l->color;
+		}
+		return any;
+	}
+
+	void compose(uint32_t *dst, const SWClip &area, int w, bool transparent) {
+		int tr = _clamp255(tint.r), tg = _clamp255(tint.g), tb = _clamp255(tint.b);
+		bool white = tr == 255 && tg == 255 && tb == 255;
+		for (int y = area.y0; y < area.y1; y++) {
+			for (size_t i = (size_t)y * w + area.x0, end = (size_t)y * w + area.x1; i < end; i++) {
+				int m = mask[i];
+				if (!m) continue;
+				uint32_t s = scratch[i];
+				int a = PX_A(s);
+				if (m != 255) a = a * m / 255;
+				if (!a) continue;
+				if (white) {
+					dst[i] = _blend(dst[i], PX_R(s), PX_G(s), PX_B(s), a, transparent);
+				} else {
+					dst[i] = _blend(dst[i], PX_R(s) * tr / 255, PX_G(s) * tg / 255, PX_B(s) * tb / 255, a, transparent);
+				}
+			}
+		}
+	}
+};
+
+static SWLightMask g_light_mask;
+
+/* an item with a screen-reading shader: hand each of its rectangles to the game's CPU version of the effect */
+static void _screen_effect(RasterizerStorageSW *storage, const RasterizerCanvas::Item *ci, RID p_material, const Color &p_mod, Draw &d) {
+	SWMaterial *m = storage->sw_material_owner.getornull(p_material);
+	if (!m) return;
+	SWShader *shader = storage->sw_shader_owner.getornull(m->shader);
+	if (!shader) return;
+	const Transform2D &xf = ci->final_transform;
+	if (!(Math::abs(xf.elements[0].y) < 1e-6f && Math::abs(xf.elements[1].x) < 1e-6f)) return;
+	for (int i = 0; i < ci->commands.size(); i++) {
+		if (ci->commands[i]->type != RasterizerCanvas::Item::Command::TYPE_RECT) continue;
+		const RasterizerCanvas::Item::CommandRect *r = static_cast<const RasterizerCanvas::Item::CommandRect *>(ci->commands[i]);
+		SWScreenRect q;
+		q.code = &shader->code;
+		q.params = &m->params;
+		q.pix = d.pix;
+		q.width = d.w;
+		q.height = d.h;
+		q.transparent = d.transparent;
+		Vector2 p0 = xf.xform(r->rect.position), p1 = xf.xform(r->rect.position + r->rect.size);
+		q.x0 = _snap(MIN(p0.x, p1.x));
+		q.y0 = _snap(MIN(p0.y, p1.y));
+		q.x1 = _snap(MAX(p0.x, p1.x));
+		q.y1 = _snap(MAX(p0.y, p1.y));
+		q.clip_x0 = d.clip.x0;
+		q.clip_y0 = d.clip.y0;
+		q.clip_x1 = d.clip.x1;
+		q.clip_y1 = d.clip.y1;
+		SWTexture *t = storage->sw_texture_owner.getornull(r->texture);
+		d.set_texture(t, false);
+		q.tex = d.tpx;
+		q.tex_w = d.tw;
+		q.tex_h = d.th;
+		bool region = r->flags & RasterizerCanvas::CANVAS_RECT_REGION;
+		q.src_x = region ? (int)r->source.position.x : 0;
+		q.src_y = region ? (int)r->source.position.y : 0;
+		q.src_w = region ? (int)r->source.size.x : d.tw;
+		q.src_h = region ? (int)r->source.size.y : d.th;
+		q.alpha = r->modulate.a * p_mod.a;
+		sw_screen_effect(q);
+	}
+}
+
+/* one command of a canvas item (for a multimesh: one instance) */
+static void _draw_command(Draw &d, RasterizerStorageSW *storage, RasterizerCanvas::Item::Command *cmd, const Transform2D &xf, const Color &item_mod, int instance) {
+	switch (cmd->type) {
+
+		case RasterizerCanvas::Item::Command::TYPE_RECT: {
+			RasterizerCanvas::Item::CommandRect *r = static_cast<RasterizerCanvas::Item::CommandRect *>(cmd);
+			SWTexture *tex = storage->sw_texture_owner.getornull(r->texture);
+			bool tile = r->flags & RasterizerCanvas::CANVAS_RECT_TILE;
+			d.set_texture(tex, tile);
+			Color mod = _mul(r->modulate, item_mod);
+			Rect2 src(0, 0, 1, 1);
+			if (d.tpx) {
+				if (r->flags & RasterizerCanvas::CANVAS_RECT_REGION) {
+					src = r->source;
+				} else if (tile) {
+					src = Rect2(0, 0, r->rect.size.x, r->rect.size.y);
+				} else {
+					src = Rect2(0, 0, d.tw, d.th);
+				}
+			}
+			_draw_quad(d, xf, r->rect, src, r->flags & RasterizerCanvas::CANVAS_RECT_FLIP_H, r->flags & RasterizerCanvas::CANVAS_RECT_FLIP_V, r->flags & RasterizerCanvas::CANVAS_RECT_TRANSPOSE, mod);
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_NINEPATCH: {
+			RasterizerCanvas::Item::CommandNinePatch *n = static_cast<RasterizerCanvas::Item::CommandNinePatch *>(cmd);
+			SWTexture *tex = storage->sw_texture_owner.getornull(n->texture);
+			d.set_texture(tex, false);
+			Color mod = _mul(n->color, item_mod);
+			Rect2 src = n->source;
+			if (d.tpx && (src.size.x == 0 || src.size.y == 0)) src = Rect2(0, 0, d.tw, d.th);
+			if (!d.tpx) src = Rect2(0, 0, 1, 1);
+			float ml = n->margin[MARGIN_LEFT], mt = n->margin[MARGIN_TOP], mr = n->margin[MARGIN_RIGHT], mb = n->margin[MARGIN_BOTTOM];
+			const Rect2 &dr = n->rect;
+			float dx[4] = { dr.position.x, dr.position.x + ml, dr.position.x + dr.size.x - mr, dr.position.x + dr.size.x };
+			float dy[4] = { dr.position.y, dr.position.y + mt, dr.position.y + dr.size.y - mb, dr.position.y + dr.size.y };
+			float sx[4] = { src.position.x, src.position.x + ml, src.position.x + src.size.x - mr, src.position.x + src.size.x };
+			float sy[4] = { src.position.y, src.position.y + mt, src.position.y + src.size.y - mb, src.position.y + src.size.y };
+			for (int j = 0; j < 3; j++) {
+				for (int i = 0; i < 3; i++) {
+					if (i == 1 && j == 1 && !n->draw_center) continue;
+					Rect2 dst(dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j]);
+					Rect2 s(sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]);
+					if (dst.size.x <= 0 || dst.size.y <= 0) continue;
+					_draw_quad(d, xf, dst, s, false, false, false, mod);
+				}
+			}
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_LINE: {
+			RasterizerCanvas::Item::CommandLine *l = static_cast<RasterizerCanvas::Item::CommandLine *>(cmd);
+			d.set_texture(NULL, false);
+			Color c = _mul(l->color, item_mod);
+			float wd = MAX(l->width, 1.0f);
+			Vector2 dir = (l->to - l->from);
+			float len = dir.length();
+			if (len <= 0.0001f) break;
+			Vector2 n = Vector2(-dir.y, dir.x) / len * (wd * 0.5f);
+			Vector2 p0 = l->from + n, p1 = l->from - n, p2 = l->to - n, p3 = l->to + n;
+			SWVertex v0 = _vtx(xf, p0, 0, 0, c), v1 = _vtx(xf, p1, 0, 0, c), v2 = _vtx(xf, p2, 0, 0, c), v3 = _vtx(xf, p3, 0, 0, c);
+			d.triangle(v0, v1, v2);
+			d.triangle(v0, v2, v3);
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_POLYLINE: {
+			RasterizerCanvas::Item::CommandPolyLine *pl = static_cast<RasterizerCanvas::Item::CommandPolyLine *>(cmd);
+			d.set_texture(NULL, false);
+			if (pl->triangles.size()) {
+				int nt = pl->triangles.size() / 3;
+				for (int t = 0; t < nt; t++) {
+					SWVertex v[3];
+					for (int k = 0; k < 3; k++) {
+						Color c = pl->triangle_colors.size() > t * 3 + k ? pl->triangle_colors[t * 3 + k] : Color(1, 1, 1, 1);
+						v[k] = _vtx(xf, pl->triangles[t * 3 + k], 0, 0, _mul(c, item_mod));
+					}
+					d.triangle(v[0], v[1], v[2]);
+				}
+			} else {
+				int nl = pl->lines.size();
+				int step = pl->multiline ? 2 : 1;
+				for (int k = 0; k + 1 < nl; k += step) {
+					Color c = pl->line_colors.size() > k ? pl->line_colors[k] : Color(1, 1, 1, 1);
+					c = _mul(c, item_mod);
+					Vector2 a = xf.xform(pl->lines[k]), b = xf.xform(pl->lines[k + 1]);
+					// one pixel wide: thin quad in device space
+					Vector2 dir = b - a;
+					float len = dir.length();
+					if (len < 0.0001f) continue;
+					Vector2 nn = Vector2(-dir.y, dir.x) / len * 0.5f;
+					Transform2D id;
+					SWVertex v0 = _vtx(id, a + nn, 0, 0, c), v1 = _vtx(id, a - nn, 0, 0, c), v2 = _vtx(id, b - nn, 0, 0, c), v3 = _vtx(id, b + nn, 0, 0, c);
+					d.triangle(v0, v1, v2);
+					d.triangle(v0, v2, v3);
+				}
+			}
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_PRIMITIVE: {
+			RasterizerCanvas::Item::CommandPrimitive *p = static_cast<RasterizerCanvas::Item::CommandPrimitive *>(cmd);
+			SWTexture *tex = storage->sw_texture_owner.getornull(p->texture);
+			d.set_texture(tex, false);
+			int np = p->points.size();
+			SWVertex v[4];
+			for (int k = 0; k < np && k < 4; k++) {
+				Color c = p->colors.size() == np ? p->colors[k] : (p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1));
+				Vector2 uv = p->uvs.size() == np ? p->uvs[k] : Vector2();
+				v[k] = _vtx(xf, p->points[k], uv.x * d.tw, uv.y * d.th, _mul(c, item_mod));
+			}
+			if (np == 3) {
+				d.triangle(v[0], v[1], v[2]);
+			} else if (np == 4) {
+				d.triangle(v[0], v[1], v[2]);
+				d.triangle(v[0], v[2], v[3]);
+			} else if (np == 2) {
+				// a line of the given width
+				Vector2 a = p->points[0], b = p->points[1];
+				Vector2 dir = b - a;
+				float len = dir.length();
+				if (len > 0.0001f) {
+					Vector2 nn = Vector2(-dir.y, dir.x) / len * (MAX(p->width, 1.0f) * 0.5f);
+					Color c = _mul(p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1), item_mod);
+					d.set_texture(NULL, false);
+					SWVertex q0 = _vtx(xf, a + nn, 0, 0, c), q1 = _vtx(xf, a - nn, 0, 0, c), q2 = _vtx(xf, b - nn, 0, 0, c), q3 = _vtx(xf, b + nn, 0, 0, c);
+					d.triangle(q0, q1, q2);
+					d.triangle(q0, q2, q3);
+				}
+			}
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_POLYGON: {
+			RasterizerCanvas::Item::CommandPolygon *p = static_cast<RasterizerCanvas::Item::CommandPolygon *>(cmd);
+			SWTexture *tex = storage->sw_texture_owner.getornull(p->texture);
+			d.set_texture(tex, false);
+			int np = p->points.size();
+			int ni = p->count > 0 ? p->count : p->indices.size();
+			if (ni > p->indices.size()) ni = p->indices.size();
+			for (int k = 0; k + 2 < ni; k += 3) {
+				SWVertex v[3];
+				bool ok = true;
+				for (int j = 0; j < 3; j++) {
+					int idx = p->indices[k + j];
+					if (idx < 0 || idx >= np) {
+						ok = false;
+						break;
+					}
+					Color c = p->colors.size() == np ? p->colors[idx] : (p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1));
+					Vector2 uv = p->uvs.size() == np ? p->uvs[idx] : Vector2();
+					v[j] = _vtx(xf, p->points[idx], uv.x * d.tw, uv.y * d.th, _mul(c, item_mod));
+				}
+				if (ok) d.triangle(v[0], v[1], v[2]);
+			}
+			if (p->antialiased && np > 2) {
+				// like desktop GL: a one pixel outline over the fill (it keeps thin tips, e.g. of light cones, visible)
+				d.set_texture(NULL, false);
+				Transform2D id;
+				for (int k = 0; k < np; k++) {
+					int k2 = (k + 1) % np;
+					Vector2 a = xf.xform(p->points[k]), b = xf.xform(p->points[k2]);
+					Vector2 dir = b - a;
+					float len = dir.length();
+					if (!(len > 0.0001f)) continue;
+					Vector2 nn = Vector2(-dir.y, dir.x) / len * 0.5f;
+					Color c = p->colors.size() == np ? p->colors[k] : (p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1));
+					c = _mul(c, item_mod);
+					SWVertex q0 = _vtx(id, a + nn, 0, 0, c), q1 = _vtx(id, a - nn, 0, 0, c), q2 = _vtx(id, b - nn, 0, 0, c), q3 = _vtx(id, b + nn, 0, 0, c);
+					d.triangle(q0, q1, q2);
+					d.triangle(q0, q2, q3);
+				}
+			}
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_CIRCLE: {
+			RasterizerCanvas::Item::CommandCircle *c = static_cast<RasterizerCanvas::Item::CommandCircle *>(cmd);
+			d.set_texture(NULL, false);
+			Color col = _mul(c->color, item_mod);
+			const int N = 24;
+			SWVertex center = _vtx(xf, c->pos, 0, 0, col);
+			SWVertex prev = _vtx(xf, c->pos + Vector2(c->radius, 0), 0, 0, col);
+			for (int k = 1; k <= N; k++) {
+				float a = Math_TAU * k / N;
+				SWVertex cur = _vtx(xf, c->pos + Vector2(Math::cos(a), Math::sin(a)) * c->radius, 0, 0, col);
+				d.triangle(center, prev, cur);
+				prev = cur;
+			}
+		} break;
+
+		case RasterizerCanvas::Item::Command::TYPE_MULTIMESH: {
+			RasterizerCanvas::Item::CommandMultiMesh *m = static_cast<RasterizerCanvas::Item::CommandMultiMesh *>(cmd);
+			SWMultiMesh *mm = storage->sw_multimesh_owner.getornull(m->multimesh);
+			if (!mm || instance >= mm->instances) break;
+			SWMesh *mesh = storage->sw_mesh_owner.getornull(mm->mesh);
+			if (!mesh) break;
+			SWTexture *tex = storage->sw_texture_owner.getornull(m->texture);
+			d.set_texture(tex, false);
+			Transform2D ixf = xf * mm->xforms[instance];
+			Color ic = _mul(mm->colors[instance], item_mod);
+			for (int s = 0; s < mesh->surfaces.size(); s++) {
+				const SWMeshSurface &surf = mesh->surfaces[s];
+				for (int k = 0; k + 2 < surf.indices.size(); k += 3) {
+					SWVertex v[3];
+					for (int j = 0; j < 3; j++) {
+						int idx = surf.indices[k + j];
+						const Vector2 &uv = surf.uvs[idx];
+						v[j] = _vtx(ixf, surf.vertices[idx], uv.x * d.tw, uv.y * d.th, _mul(surf.colors[idx], ic));
+					}
+					d.triangle(v[0], v[1], v[2]);
+				}
+			}
+		} break;
+
+		default:
+			break;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* redraw only what changed
+ *
+ * canvas_render_items() only notes what is to be drawn: one "unit" per command (per instance for a multimesh, so every
+ * particle counts on its own). When the viewport is finished each unit is hashed into the screen tiles it touches. A tile
+ * whose units are the same as in the last frame keeps its pixels; the others are cleared and drawn again, units in
+ * order, clipped to those tiles. Items that read or mask the screen (effects, "light only") are redrawn every frame.
+ * PT_FULLREDRAW=1 redraws everything; PT_DIRTYCHECK=1 compares each frame with a complete redraw. */
+
+#define SW_TILE 16
+#define SW_TILES 64 // per axis: targets up to 1024 pixels
+
+enum { SW_UNIT_COMMAND, SW_UNIT_LIGHT_ONLY, SW_UNIT_SCREEN_EFFECT };
+
+struct SWUnit {
+	RasterizerCanvas::Item *item;
+	RasterizerCanvas::Item::Command *cmd;
+	RID material;
+	Transform2D xf;
+	Color mod;
+	SWClip clip; // the item's clip rectangle
+	SWClip box; // where it can put pixels: its bounds inside that clip
+	int kind, instance, z;
+	int light_first, light_count;
+	uint32_t hash;
+	int spans; // -1: all of tx0..tx1 x ty0..ty1; else index of one column mask per row in g_spans
+	uint8_t tx0, ty0, tx1, ty1; // tiles it touches, inclusive
+};
+
+static LocalVector<SWUnit> g_units;
+static LocalVector<uint64_t> g_spans;
+static LocalVector<RasterizerCanvas::Light *> g_lights;
+static LocalVector<SWClip> g_dirty_rects; // redrawn by the last flush
+static LocalVector<SWClip> g_blit_rects; // redrawn since the last copy to the screen
+static SWRenderTarget *g_rec_rt = NULL; // target being recorded
+static bool g_rec_cleared = false;
+static uint32_t g_rec_clear_px = 0;
+static SWRenderTarget *g_prev_rt = NULL;
+static int g_prev_w = 0, g_prev_h = 0;
+static uint32_t g_prev_clear_px = 0;
+static bool g_prev_valid = false;
+static uint32_t g_tile_hash[SW_TILES * SW_TILES];
+static bool g_full_redraw = false, g_dirty_check = false;
+static uint64_t g_perf_dirty_px = 0, g_perf_total_px = 0;
+static uint32_t g_flush_no = 0;
+
+/* The shift matters: a multiply only carries differences upwards, and round floats (0.4375, 1.0 ...) differ in their top
+ * bits only, so without it equal changes to several values could cancel out and a changed tile would be kept. */
+static _FORCE_INLINE_ uint32_t _mix(uint32_t h, uint32_t v) {
+	h = (h ^ v) * 0x9E3779B1u;
+	return h ^ (h >> 15);
+}
+static _FORCE_INLINE_ uint32_t _mix_f(uint32_t h, float f) {
+	uint32_t v;
+	memcpy(&v, &f, 4);
+	return _mix(h, v);
+}
+static _FORCE_INLINE_ uint32_t _mix_v(uint32_t h, const Vector2 &p) {
+	return _mix_f(_mix_f(h, p.x), p.y);
+}
+static _FORCE_INLINE_ uint32_t _mix_r(uint32_t h, const Rect2 &r) {
+	return _mix_v(_mix_v(h, r.position), r.size);
+}
+static _FORCE_INLINE_ uint32_t _mix_c(uint32_t h, const Color &c) {
+	return _mix_f(_mix_f(_mix_f(_mix_f(h, c.r), c.g), c.b), c.a);
+}
+static uint32_t _mix_tex(uint32_t h, RasterizerStorageSW *storage, RID p_texture) {
+	SWTexture *t = storage->sw_texture_owner.getornull(p_texture);
+	if (!t) return h;
+	h = _mix(h, (uint32_t)(uintptr_t)t);
+	return _mix(h, t->rt ? g_flush_no : t->stamp); // a viewport texture may change at any time
+}
+
+/* bounds of a command in target space; false when it draws nothing */
+struct SWBounds {
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+	void add(const Vector2 &p) {
+		if (p.x < x0) x0 = p.x;
+		if (p.y < y0) y0 = p.y;
+		if (p.x > x1) x1 = p.x;
+		if (p.y > y1) y1 = p.y;
+	}
+	void add_rect(const Transform2D &xf, const Rect2 &r, float grow) {
+		Vector2 a = r.position - Vector2(grow, grow), b = r.position + r.size + Vector2(grow, grow);
+		add(xf.xform(a));
+		add(xf.xform(Vector2(b.x, a.y)));
+		add(xf.xform(b));
+		add(xf.xform(Vector2(a.x, b.y)));
+	}
+	/* pixel box with a margin for rounding, inside `clip`; false when empty */
+	bool box(const SWClip &clip, int grow, SWClip &r) const {
+		if (!(x0 <= x1 && y0 <= y1)) return false;
+		r.x0 = MAX(clip.x0, x0 > -100000.0f ? _ifloor_t(x0) - 1 - grow : clip.x0);
+		r.y0 = MAX(clip.y0, y0 > -100000.0f ? _ifloor_t(y0) - 1 - grow : clip.y0);
+		r.x1 = MIN(clip.x1, x1 < 100000.0f ? _ifloor_t(x1) + 2 + grow : clip.x1);
+		r.y1 = MIN(clip.y1, y1 < 100000.0f ? _ifloor_t(y1) + 2 + grow : clip.y1);
+		return r.x0 < r.x1 && r.y0 < r.y1;
+	}
+};
+
+/* the tile columns a unit touches in tile row ty */
+static _FORCE_INLINE_ uint64_t _columns(const SWUnit &u, int ty) {
+	if (u.spans >= 0) return g_spans[u.spans + ty - u.ty0];
+	return (((uint64_t)2 << u.tx1) - 1) & ~(((uint64_t)1 << u.tx0) - 1);
+}
+
+/* A polygon (a slanted light cone, say) often covers little of its bounding box: work out, for each row of tiles, the
+ * columns its triangles reach. Stays inside the unit's own tile range. */
+static void _polygon_spans(SWUnit &u, const RasterizerCanvas::Item::CommandPolygon *p, const Transform2D &xf) {
+	int rows = u.ty1 - u.ty0 + 1;
+	if (rows < 2 && u.tx1 - u.tx0 < 2) return;
+	int np = p->points.size();
+	int ni = p->count > 0 ? MIN(p->count, p->indices.size()) : p->indices.size();
+	int first = g_spans.size();
+	for (int r = 0; r < rows; r++) g_spans.push_back(0);
+	const float grow = 2.0f; // rounding of the corners and the outline
+	for (int k = 0; k + 2 < ni; k += 3) {
+		Vector2 v[3];
+		for (int j = 0; j < 3; j++) {
+			int idx = p->indices[k + j];
+			if (idx < 0 || idx >= np) return; // keep the whole box
+			v[j] = xf.xform(p->points[idx]);
+			if (!(Math::abs(v[j].x) < 100000.0f && Math::abs(v[j].y) < 100000.0f)) return;
+		}
+		for (int r = 0; r < rows; r++) {
+			float top = (u.ty0 + r) * SW_TILE - grow, bottom = (u.ty0 + r + 1) * SW_TILE + grow;
+			float lo = 1e30f, hi = -1e30f;
+			for (int j = 0; j < 3; j++) {
+				const Vector2 &a = v[j], &b = v[(j + 1) % 3];
+				if (a.y >= top && a.y <= bottom) {
+					lo = MIN(lo, a.x);
+					hi = MAX(hi, a.x);
+				}
+				float edge[2] = { top, bottom };
+				for (int e = 0; e < 2; e++) {
+					if ((a.y - edge[e]) * (b.y - edge[e]) < 0) {
+						float x = a.x + (b.x - a.x) * (edge[e] - a.y) / (b.y - a.y);
+						lo = MIN(lo, x);
+						hi = MAX(hi, x);
+					}
+				}
+			}
+			if (lo > hi) continue;
+			int c0 = MAX((int)u.tx0, _ifloor_t((lo - grow) / SW_TILE)), c1 = MIN((int)u.tx1, _ifloor_t((hi + grow) / SW_TILE));
+			if (c0 <= c1) g_spans[first + r] |= (((uint64_t)2 << c1) - 1) & ~(((uint64_t)1 << c0) - 1);
+		}
+	}
+	u.spans = first;
+}
+
+static void _add_unit(SWUnit &u, const SWClip &box) {
+	u.spans = -1;
+	u.box = box;
+	u.tx0 = MIN(box.x0 / SW_TILE, SW_TILES - 1);
+	u.ty0 = MIN(box.y0 / SW_TILE, SW_TILES - 1);
+	u.tx1 = MIN((box.x1 - 1) / SW_TILE, SW_TILES - 1);
+	u.ty1 = MIN((box.y1 - 1) / SW_TILE, SW_TILES - 1);
+	g_units.push_back(u);
+}
+
+/* note one command: its bounds and a hash of everything that decides its pixels */
+static void _record_command(RasterizerStorageSW *storage, SWUnit &u, const Transform2D &xf) {
+	RasterizerCanvas::Item::Command *cmd = u.cmd;
+	u.xf = xf;
+	uint32_t h = 2166136261u;
+	h = _mix(h, cmd->type);
+	h = _mix_v(_mix_v(_mix_v(h, xf.elements[0]), xf.elements[1]), xf.elements[2]);
+	if (cmd->type != RasterizerCanvas::Item::Command::TYPE_RECT) h = _mix_c(h, u.mod);
+	h = _mix(_mix(_mix(_mix(h, u.clip.x0), u.clip.y0), u.clip.x1), u.clip.y1);
+	SWBounds b;
+	SWClip box;
+
+	switch (cmd->type) {
+		case RasterizerCanvas::Item::Command::TYPE_RECT: {
+			RasterizerCanvas::Item::CommandRect *r = static_cast<RasterizerCanvas::Item::CommandRect *>(cmd);
+			b.add(xf.xform(r->rect.position));
+			b.add(xf.xform(r->rect.position + r->rect.size));
+			bool straight = Math::abs(xf.elements[0].y) < 1e-6f && Math::abs(xf.elements[1].x) < 1e-6f;
+			if (!straight) b.add_rect(xf, r->rect, 0);
+			if (!b.box(u.clip, 0, box)) return;
+			h = _mix_r(_mix_r(h, r->rect), r->source);
+			// An upright rectangle is drawn with its colour in 8 bits per channel, so hash that: a value creeping towards
+			// its goal (a fading full-screen shade) then stops counting as a change once the pixels stop changing.
+			Color c = _mul(r->modulate, u.mod);
+			if (straight) h = _mix(h, (uint32_t)_clamp255(c.r) | (uint32_t)_clamp255(c.g) << 8 | (uint32_t)_clamp255(c.b) << 16 | (uint32_t)_clamp255(c.a) << 24);
+			else h = _mix_c(h, c);
+			h = _mix_tex(_mix(h, r->flags), storage, r->texture);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_NINEPATCH: {
+			RasterizerCanvas::Item::CommandNinePatch *n = static_cast<RasterizerCanvas::Item::CommandNinePatch *>(cmd);
+			b.add_rect(xf, n->rect, 0);
+			if (!b.box(u.clip, 0, box)) return;
+			h = _mix_c(_mix_r(_mix_r(h, n->rect), n->source), n->color);
+			for (int i = 0; i < 4; i++) h = _mix_f(h, n->margin[i]);
+			h = _mix_tex(_mix(h, n->draw_center), storage, n->texture);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_LINE: {
+			RasterizerCanvas::Item::CommandLine *l = static_cast<RasterizerCanvas::Item::CommandLine *>(cmd);
+			float grow = MAX(l->width, 1.0f);
+			b.add_rect(xf, Rect2(l->from, Size2()), grow);
+			b.add_rect(xf, Rect2(l->to, Size2()), grow);
+			if (!b.box(u.clip, 1, box)) return;
+			h = _mix_f(_mix_c(_mix_v(_mix_v(h, l->from), l->to), l->color), l->width);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_POLYLINE: {
+			RasterizerCanvas::Item::CommandPolyLine *pl = static_cast<RasterizerCanvas::Item::CommandPolyLine *>(cmd);
+			for (int i = 0; i < pl->triangles.size(); i++) {
+				b.add(xf.xform(pl->triangles[i]));
+				h = _mix_v(h, pl->triangles[i]);
+			}
+			for (int i = 0; i < pl->lines.size(); i++) {
+				b.add(xf.xform(pl->lines[i]));
+				h = _mix_v(h, pl->lines[i]);
+			}
+			if (!b.box(u.clip, 1, box)) return;
+			for (int i = 0; i < pl->triangle_colors.size(); i++) h = _mix_c(h, pl->triangle_colors[i]);
+			for (int i = 0; i < pl->line_colors.size(); i++) h = _mix_c(h, pl->line_colors[i]);
+			h = _mix(h, pl->multiline);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_PRIMITIVE: {
+			RasterizerCanvas::Item::CommandPrimitive *p = static_cast<RasterizerCanvas::Item::CommandPrimitive *>(cmd);
+			for (int i = 0; i < p->points.size(); i++) {
+				b.add_rect(xf, Rect2(p->points[i], Size2()), MAX(p->width, 1.0f));
+				h = _mix_v(h, p->points[i]);
+			}
+			if (!b.box(u.clip, 1, box)) return;
+			for (int i = 0; i < p->uvs.size(); i++) h = _mix_v(h, p->uvs[i]);
+			for (int i = 0; i < p->colors.size(); i++) h = _mix_c(h, p->colors[i]);
+			h = _mix_tex(_mix_f(h, p->width), storage, p->texture);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_POLYGON: {
+			RasterizerCanvas::Item::CommandPolygon *p = static_cast<RasterizerCanvas::Item::CommandPolygon *>(cmd);
+			for (int i = 0; i < p->points.size(); i++) {
+				b.add(xf.xform(p->points[i]));
+				h = _mix_v(h, p->points[i]);
+			}
+			if (!b.box(u.clip, 1, box)) return;
+			for (int i = 0; i < p->uvs.size(); i++) h = _mix_v(h, p->uvs[i]);
+			for (int i = 0; i < p->colors.size(); i++) h = _mix_c(h, p->colors[i]);
+			for (int i = 0; i < p->indices.size(); i++) h = _mix(h, p->indices[i]);
+			h = _mix_tex(_mix(_mix(h, p->count), p->antialiased), storage, p->texture);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_CIRCLE: {
+			RasterizerCanvas::Item::CommandCircle *c = static_cast<RasterizerCanvas::Item::CommandCircle *>(cmd);
+			b.add_rect(xf, Rect2(c->pos, Size2()), c->radius);
+			if (!b.box(u.clip, 0, box)) return;
+			h = _mix_c(_mix_f(_mix_v(h, c->pos), c->radius), c->color);
+		} break;
+		case RasterizerCanvas::Item::Command::TYPE_MULTIMESH: {
+			RasterizerCanvas::Item::CommandMultiMesh *m = static_cast<RasterizerCanvas::Item::CommandMultiMesh *>(cmd);
+			SWMultiMesh *mm = storage->sw_multimesh_owner.getornull(m->multimesh);
+			if (!mm) return;
+			SWMesh *mesh = storage->sw_mesh_owner.getornull(mm->mesh);
+			if (!mesh || !mesh->surfaces.size()) return;
+			h = _mix_tex(_mix(_mix(h, (uint32_t)(uintptr_t)mesh), mesh->surfaces.size()), storage, m->texture);
+			int count = mm->visible < 0 ? mm->instances : MIN(mm->visible, mm->instances);
+			for (int i = 0; i < count; i++) {
+				if (mm->colors[i].a * u.mod.a <= 0.001f) continue;
+				const Transform2D &t = mm->xforms[i];
+				if (t.elements[0] == Vector2() && t.elements[1] == Vector2()) continue; // unused particle
+				Transform2D ixf = xf * t;
+				SWBounds ib;
+				ib.add_rect(ixf, mesh->bounds, 0);
+				if (!ib.box(u.clip, 0, box)) continue;
+				u.instance = i;
+				u.hash = _mix_c(_mix_v(_mix_v(_mix_v(h, ixf.elements[0]), ixf.elements[1]), ixf.elements[2]), mm->colors[i]);
+				_add_unit(u, box);
+			}
+			return;
+		}
+		default:
+			return;
+	}
+	u.instance = 0;
+	u.hash = h;
+	_add_unit(u, box);
+	if (cmd->type == RasterizerCanvas::Item::Command::TYPE_POLYGON) _polygon_spans(g_units[g_units.size() - 1], static_cast<RasterizerCanvas::Item::CommandPolygon *>(cmd), xf);
+}
+
 void RasterizerCanvasSW::canvas_render_items(Item *p_item_list, int p_z, const Color &p_modulate, Light *p_light, const Transform2D &p_base_transform) {
 
 	uint64_t t_start = OS::get_singleton()->get_ticks_usec();
 	SWRenderTarget *rt = state->rt;
 	if (!rt || !rt->pix) return;
 	rt->used = true;
+	g_rec_rt = rt;
 
-	Draw d;
-	d.pix = rt->pix;
-	d.w = rt->width;
-	d.h = rt->height;
-	d.transparent = rt->transparent;
-	d.tex = NULL;
-	d.tpx = NULL;
-	d.tw = d.th = 0;
-	d.wrap = false;
+	int light_first = g_lights.size();
+	for (Light *l = p_light; l; l = l->next_ptr) g_lights.push_back(l); // the chain is rebuilt for every layer
+	int light_count = g_lights.size() - light_first;
 
 	while (p_item_list) {
 		Item *ci = p_item_list;
@@ -1254,246 +2006,290 @@ void RasterizerCanvasSW::canvas_render_items(Item *p_item_list, int p_z, const C
 		Color item_mod = _mul(ci->final_modulate, p_modulate);
 		if (item_mod.a <= 0.001f) continue;
 
-		d.clip.x0 = 0;
-		d.clip.y0 = 0;
-		d.clip.x1 = d.w;
-		d.clip.y1 = d.h;
+		SWClip clip = { 0, 0, rt->width, rt->height };
 		if (ci->final_clip_owner) {
 			const Rect2 &cr = ci->final_clip_owner->final_clip_rect;
-			d.clip.x0 = MAX(0, (int)cr.position.x);
-			d.clip.y0 = MAX(0, (int)cr.position.y);
-			d.clip.x1 = MIN(d.w, (int)(cr.position.x + cr.size.x));
-			d.clip.y1 = MIN(d.h, (int)(cr.position.y + cr.size.y));
+			clip.x0 = MAX(0, (int)cr.position.x);
+			clip.y0 = MAX(0, (int)cr.position.y);
+			clip.x1 = MIN(rt->width, (int)(cr.position.x + cr.size.x));
+			clip.y1 = MIN(rt->height, (int)(cr.position.y + cr.size.y));
 		}
 
 		Transform2D xf = ci->final_transform;
+
+		SWUnit u;
+		u.item = ci;
+		u.cmd = NULL;
+		u.mod = item_mod;
+		u.clip = clip;
+		u.instance = 0;
+		u.z = p_z;
+		u.light_first = light_first;
+		u.light_count = light_count;
+
+		const Item *material_owner = ci->material_owner ? ci->material_owner : ci;
+		u.material = material_owner->material;
+		int material = storage->material_kind(u.material);
 
 		int ncmd = ci->commands.size();
 		g_perf.items++;
 		if (ncmd > 6) {
 			// whole item off screen (tile map chunks mostly are): skip its commands without touching them
 			Rect2 ir = xf.xform(ci->get_rect());
-			if (ir.position.x > d.clip.x1 + 1 || ir.position.y > d.clip.y1 + 1 || ir.position.x + ir.size.x < d.clip.x0 - 1 || ir.position.y + ir.size.y < d.clip.y0 - 1) {
+			if (ir.position.x > clip.x1 + 1 || ir.position.y > clip.y1 + 1 || ir.position.x + ir.size.x < clip.x0 - 1 || ir.position.y + ir.size.y < clip.y0 - 1) {
 				g_perf.items_culled++;
 				continue;
 			}
 		}
-		for (int ci_cmd = 0; ci_cmd < ncmd; ci_cmd++) {
-			Item::Command *cmd = ci->commands[ci_cmd];
+
+		if (material & (SW_SHADER_READS_SCREEN | SW_SHADER_LIGHT_ONLY)) {
+			// one unit for the whole item, redrawn every frame
+			bool effect = material & SW_SHADER_READS_SCREEN;
+			if (!effect && !light_count) continue;
+			SWBounds b;
+			b.add_rect(xf, ci->get_rect(), 0);
+			SWClip box;
+			SWClip screen = { 0, 0, rt->width, rt->height };
+			if (!b.box(effect ? screen : clip, effect ? SW_SCREEN_EFFECT_MARGIN : 0, box)) continue;
+			u.kind = effect ? SW_UNIT_SCREEN_EFFECT : SW_UNIT_LIGHT_ONLY;
+			u.xf = xf;
+			u.hash = _mix(_mix(2166136261u, (uint32_t)(uintptr_t)ci), u.kind);
+			_add_unit(u, box);
+			continue;
+		}
+
+		u.kind = SW_UNIT_COMMAND;
+		for (int i = 0; i < ncmd; i++) {
+			Item::Command *cmd = ci->commands[i];
 			g_perf.cmds[cmd->type]++;
-			switch (cmd->type) {
+			if (cmd->type == Item::Command::TYPE_TRANSFORM) {
+				xf = ci->final_transform * static_cast<Item::CommandTransform *>(cmd)->xform;
+				continue;
+			}
+			u.cmd = cmd;
+			_record_command(storage, u, xf);
+		}
+	}
+	g_perf.render_us += OS::get_singleton()->get_ticks_usec() - t_start;
+}
 
-				case Item::Command::TYPE_TRANSFORM: {
-					xf = ci->final_transform * static_cast<Item::CommandTransform *>(cmd)->xform;
-				} break;
+/* draw one unit with the clip rectangle already set in d */
+static void _draw_unit(Draw &d, RasterizerStorageSW *storage, const SWUnit &u) {
+	if (u.kind == SW_UNIT_COMMAND) {
+		_draw_command(d, storage, u.cmd, u.xf, u.mod, u.instance);
+	} else if (u.kind == SW_UNIT_SCREEN_EFFECT) {
+		_screen_effect(storage, u.item, u.material, u.mod, d);
+	} else {
+		// "light only": limit the work to the item's own area, draw it into the scratch buffer, blend it through the lights
+		SWClip area = d.clip;
+		Rect2 ir = u.xf.xform(u.item->get_rect());
+		area.x0 = MAX(area.x0, _ifloor_t(ir.position.x));
+		area.y0 = MAX(area.y0, _ifloor_t(ir.position.y));
+		area.x1 = MIN(area.x1, _ifloor_t(ir.position.x + ir.size.x) + 1);
+		area.y1 = MIN(area.y1, _ifloor_t(ir.position.y + ir.size.y) + 1);
+		if (area.x0 >= area.x1 || area.y0 >= area.y1) return;
+		g_light_mask.reserve((size_t)d.w * d.h);
+		if (!g_light_mask.build(storage, u.item, u.z, g_lights.ptr() + u.light_first, u.light_count, area, d.w)) return;
+		for (int y = area.y0; y < area.y1; y++) memset(g_light_mask.scratch + (size_t)y * d.w + area.x0, 0, (size_t)(area.x1 - area.x0) * 4);
+		uint32_t *target = d.pix;
+		bool transparent = d.transparent;
+		d.pix = g_light_mask.scratch;
+		d.transparent = true;
+		d.clip = area;
+		Transform2D xf = u.xf;
+		for (int i = 0; i < u.item->commands.size(); i++) {
+			RasterizerCanvas::Item::Command *cmd = u.item->commands[i];
+			if (cmd->type == RasterizerCanvas::Item::Command::TYPE_TRANSFORM) {
+				xf = u.xf * static_cast<RasterizerCanvas::Item::CommandTransform *>(cmd)->xform;
+				continue;
+			}
+			_draw_command(d, storage, cmd, xf, u.mod, 0);
+		}
+		d.pix = target;
+		d.transparent = transparent;
+		g_light_mask.compose(target, area, d.w, transparent);
+	}
+}
 
-				case Item::Command::TYPE_RECT: {
-					Item::CommandRect *r = static_cast<Item::CommandRect *>(cmd);
-					{
-						// cheap reject before any texture work
-						Vector2 a = xf.xform(r->rect.position), b = xf.xform(r->rect.position + r->rect.size);
-						float lx = MIN(a.x, b.x), hx = MAX(a.x, b.x), ly = MIN(a.y, b.y), hy = MAX(a.y, b.y);
-						bool axis_aligned = Math::abs(xf.elements[0].y) < 1e-6f && Math::abs(xf.elements[1].x) < 1e-6f;
-						if (axis_aligned && (hx < d.clip.x0 - 1 || lx > d.clip.x1 + 1 || hy < d.clip.y0 - 1 || ly > d.clip.y1 + 1)) {
-							g_perf.rejected++;
-							break;
-						}
+/* commands drawn with triangle() only (rectangles go through rect(), which does not look at the mask) */
+static _FORCE_INLINE_ bool _only_triangles(const RasterizerCanvas::Item::Command *cmd) {
+	switch (cmd->type) {
+		case RasterizerCanvas::Item::Command::TYPE_LINE:
+		case RasterizerCanvas::Item::Command::TYPE_POLYLINE:
+		case RasterizerCanvas::Item::Command::TYPE_PRIMITIVE:
+		case RasterizerCanvas::Item::Command::TYPE_POLYGON:
+		case RasterizerCanvas::Item::Command::TYPE_CIRCLE:
+		case RasterizerCanvas::Item::Command::TYPE_MULTIMESH:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static void _fill(uint32_t *pix, int w, const SWClip &r, uint32_t px) {
+	for (int y = r.y0; y < r.y1; y++) {
+		uint32_t *p = pix + (size_t)y * w + r.x0, *end = p + (r.x1 - r.x0);
+		while (p < end) *p++ = px;
+	}
+}
+
+static void _dirty_check(Draw d, RasterizerStorageSW *storage, SWRenderTarget *rt) {
+	static uint32_t *full = NULL;
+	static size_t full_n = 0;
+	static uint32_t frames = 0, bad_frames = 0;
+	size_t n = (size_t)rt->width * rt->height;
+	if (n > full_n) {
+		if (full) memfree(full);
+		full = (uint32_t *)memalloc(n * 4);
+		full_n = n;
+	}
+	SWClip all = { 0, 0, rt->width, rt->height };
+	_fill(full, rt->width, all, g_rec_clear_px);
+	d.pix = full;
+	for (uint32_t i = 0; i < g_units.size(); i++) {
+		d.clip = g_units[i].clip;
+		_draw_unit(d, storage, g_units[i]);
+	}
+	int bad = 0, maxd = 0;
+	for (size_t i = 0; i < n; i++) {
+		uint32_t a = full[i], b = rt->pix[i];
+		if (a == b) continue;
+		bad++;
+		for (int s = 0; s < 24; s += 8) maxd = MAX(maxd, ABS((int)((a >> s) & 255) - (int)((b >> s) & 255)));
+	}
+	frames++;
+	if (bad) {
+		bad_frames++;
+		if (bad_frames <= 40 || bad_frames % 100 == 0) fprintf(stderr, "pt: dirtycheck frame %u: %d pixels differ, largest difference %d\n", frames, bad, maxd);
+	}
+	if (frames % 300 == 0) fprintf(stderr, "pt: dirtycheck %u frames checked, %u with any difference\n", frames, bad_frames);
+}
+
+/* the viewport is complete: find the tiles that changed and draw them */
+static void _flush(RasterizerStorageSW *storage) {
+	SWRenderTarget *rt = g_rec_rt;
+	if (!rt) return;
+	g_rec_rt = NULL;
+	uint64_t t_start = OS::get_singleton()->get_ticks_usec();
+	g_flush_no++;
+	int w = rt->width, h = rt->height;
+	int tiles_x = MIN((w + SW_TILE - 1) / SW_TILE, SW_TILES), tiles_y = MIN((h + SW_TILE - 1) / SW_TILE, SW_TILES);
+	bool full = g_full_redraw || !g_rec_cleared || !g_prev_valid || rt != g_prev_rt || w != g_prev_w || h != g_prev_h || g_rec_clear_px != g_prev_clear_px || w > SW_TILE * SW_TILES || h > SW_TILE * SW_TILES;
+
+	static uint32_t now[SW_TILES * SW_TILES];
+	for (int ty = 0; ty < tiles_y; ty++)
+		for (int tx = 0; tx < tiles_x; tx++) now[ty * SW_TILES + tx] = 0;
+	for (uint32_t i = 0; i < g_units.size(); i++) {
+		const SWUnit &u = g_units[i];
+		for (int ty = u.ty0; ty <= u.ty1; ty++) {
+			uint64_t columns = _columns(u, ty);
+			for (int tx = u.tx0; tx <= u.tx1; tx++)
+				if (columns & ((uint64_t)1 << tx)) now[ty * SW_TILES + tx] = _mix(now[ty * SW_TILES + tx], u.hash);
+		}
+	}
+	static uint64_t dirty[SW_TILES];
+	for (int ty = 0; ty < tiles_y; ty++) {
+		uint64_t m = 0;
+		for (int tx = 0; tx < tiles_x; tx++) {
+			if (full || now[ty * SW_TILES + tx] != g_tile_hash[ty * SW_TILES + tx]) m |= (uint64_t)1 << tx;
+			g_tile_hash[ty * SW_TILES + tx] = now[ty * SW_TILES + tx];
+		}
+		dirty[ty] = m;
+	}
+	// One row of tiles per frame is redrawn even if nothing changed: this device's FPU now and then gives a wrong result,
+	// and a kept tile would otherwise keep such a glitch. The whole screen is renewed every tiles_y frames.
+	if (!g_dirty_check) dirty[g_flush_no % tiles_y] |= (((uint64_t)2 << (tiles_x - 1)) - 1);
+	for (uint32_t i = 0; i < g_units.size(); i++) {
+		const SWUnit &u = g_units[i];
+		if (u.kind == SW_UNIT_COMMAND) continue;
+		for (int ty = u.ty0; ty <= u.ty1; ty++) dirty[ty] |= _columns(u, ty);
+	}
+
+	// rectangles: runs of changed tiles per row, joined with the same run in the row above
+	g_dirty_rects.clear();
+	if (full) {
+		SWClip all = { 0, 0, w, h };
+		g_dirty_rects.push_back(all);
+	} else {
+		for (int ty = 0; ty < tiles_y; ty++) {
+			int tx = 0;
+			while (tx < tiles_x) {
+				if (!(dirty[ty] & ((uint64_t)1 << tx))) {
+					tx++;
+					continue;
+				}
+				int first = tx;
+				while (tx < tiles_x && (dirty[ty] & ((uint64_t)1 << tx))) tx++;
+				SWClip r = { first * SW_TILE, ty * SW_TILE, MIN(tx * SW_TILE, w), MIN((ty + 1) * SW_TILE, h) };
+				bool joined = false;
+				for (int k = (int)g_dirty_rects.size() - 1; k >= 0 && !joined; k--) {
+					SWClip &o = g_dirty_rects[k];
+					if (o.y1 == r.y0 && o.x0 == r.x0 && o.x1 == r.x1) {
+						o.y1 = r.y1;
+						joined = true;
 					}
-					SWTexture *tex = storage->sw_texture_owner.getornull(r->texture);
-					bool tile = r->flags & CANVAS_RECT_TILE;
-					d.set_texture(tex, tile);
-					Color mod = _mul(r->modulate, item_mod);
-					Rect2 src(0, 0, 1, 1);
-					if (d.tpx) {
-						if (r->flags & CANVAS_RECT_REGION) {
-							src = r->source;
-						} else if (tile) {
-							src = Rect2(0, 0, r->rect.size.x, r->rect.size.y);
-						} else {
-							src = Rect2(0, 0, d.tw, d.th);
-						}
-					}
-					_draw_quad(d, xf, r->rect, src, r->flags & CANVAS_RECT_FLIP_H, r->flags & CANVAS_RECT_FLIP_V, r->flags & CANVAS_RECT_TRANSPOSE, mod);
-				} break;
-
-				case Item::Command::TYPE_NINEPATCH: {
-					Item::CommandNinePatch *n = static_cast<Item::CommandNinePatch *>(cmd);
-					SWTexture *tex = storage->sw_texture_owner.getornull(n->texture);
-					d.set_texture(tex, false);
-					Color mod = _mul(n->color, item_mod);
-					Rect2 src = n->source;
-					if (d.tpx && (src.size.x == 0 || src.size.y == 0)) src = Rect2(0, 0, d.tw, d.th);
-					if (!d.tpx) src = Rect2(0, 0, 1, 1);
-					float ml = n->margin[MARGIN_LEFT], mt = n->margin[MARGIN_TOP], mr = n->margin[MARGIN_RIGHT], mb = n->margin[MARGIN_BOTTOM];
-					const Rect2 &dr = n->rect;
-					float dx[4] = { dr.position.x, dr.position.x + ml, dr.position.x + dr.size.x - mr, dr.position.x + dr.size.x };
-					float dy[4] = { dr.position.y, dr.position.y + mt, dr.position.y + dr.size.y - mb, dr.position.y + dr.size.y };
-					float sx[4] = { src.position.x, src.position.x + ml, src.position.x + src.size.x - mr, src.position.x + src.size.x };
-					float sy[4] = { src.position.y, src.position.y + mt, src.position.y + src.size.y - mb, src.position.y + src.size.y };
-					for (int j = 0; j < 3; j++) {
-						for (int i = 0; i < 3; i++) {
-							if (i == 1 && j == 1 && !n->draw_center) continue;
-							Rect2 dst(dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j]);
-							Rect2 s(sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]);
-							if (dst.size.x <= 0 || dst.size.y <= 0) continue;
-							_draw_quad(d, xf, dst, s, false, false, false, mod);
-						}
-					}
-				} break;
-
-				case Item::Command::TYPE_LINE: {
-					Item::CommandLine *l = static_cast<Item::CommandLine *>(cmd);
-					d.set_texture(NULL, false);
-					Color c = _mul(l->color, item_mod);
-					float wd = MAX(l->width, 1.0f);
-					Vector2 dir = (l->to - l->from);
-					float len = dir.length();
-					if (len <= 0.0001f) break;
-					Vector2 n = Vector2(-dir.y, dir.x) / len * (wd * 0.5f);
-					Vector2 p0 = l->from + n, p1 = l->from - n, p2 = l->to - n, p3 = l->to + n;
-					SWVertex v0 = _vtx(xf, p0, 0, 0, c), v1 = _vtx(xf, p1, 0, 0, c), v2 = _vtx(xf, p2, 0, 0, c), v3 = _vtx(xf, p3, 0, 0, c);
-					d.triangle(v0, v1, v2);
-					d.triangle(v0, v2, v3);
-				} break;
-
-				case Item::Command::TYPE_POLYLINE: {
-					Item::CommandPolyLine *pl = static_cast<Item::CommandPolyLine *>(cmd);
-					d.set_texture(NULL, false);
-					if (pl->triangles.size()) {
-						int nt = pl->triangles.size() / 3;
-						for (int t = 0; t < nt; t++) {
-							SWVertex v[3];
-							for (int k = 0; k < 3; k++) {
-								Color c = pl->triangle_colors.size() > t * 3 + k ? pl->triangle_colors[t * 3 + k] : Color(1, 1, 1, 1);
-								v[k] = _vtx(xf, pl->triangles[t * 3 + k], 0, 0, _mul(c, item_mod));
-							}
-							d.triangle(v[0], v[1], v[2]);
-						}
-					} else {
-						int nl = pl->lines.size();
-						int step = pl->multiline ? 2 : 1;
-						for (int k = 0; k + 1 < nl; k += step) {
-							Color c = pl->line_colors.size() > k ? pl->line_colors[k] : Color(1, 1, 1, 1);
-							c = _mul(c, item_mod);
-							Vector2 a = xf.xform(pl->lines[k]), b = xf.xform(pl->lines[k + 1]);
-							// one pixel wide: thin quad in device space
-							Vector2 dir = b - a;
-							float len = dir.length();
-							if (len < 0.0001f) continue;
-							Vector2 nn = Vector2(-dir.y, dir.x) / len * 0.5f;
-							Transform2D id;
-							SWVertex v0 = _vtx(id, a + nn, 0, 0, c), v1 = _vtx(id, a - nn, 0, 0, c), v2 = _vtx(id, b - nn, 0, 0, c), v3 = _vtx(id, b + nn, 0, 0, c);
-							d.triangle(v0, v1, v2);
-							d.triangle(v0, v2, v3);
-						}
-					}
-				} break;
-
-				case Item::Command::TYPE_PRIMITIVE: {
-					Item::CommandPrimitive *p = static_cast<Item::CommandPrimitive *>(cmd);
-					SWTexture *tex = storage->sw_texture_owner.getornull(p->texture);
-					d.set_texture(tex, false);
-					int np = p->points.size();
-					SWVertex v[4];
-					for (int k = 0; k < np && k < 4; k++) {
-						Color c = p->colors.size() == np ? p->colors[k] : (p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1));
-						Vector2 uv = p->uvs.size() == np ? p->uvs[k] : Vector2();
-						v[k] = _vtx(xf, p->points[k], uv.x * d.tw, uv.y * d.th, _mul(c, item_mod));
-					}
-					if (np == 3) {
-						d.triangle(v[0], v[1], v[2]);
-					} else if (np == 4) {
-						d.triangle(v[0], v[1], v[2]);
-						d.triangle(v[0], v[2], v[3]);
-					} else if (np == 2) {
-						// a line of the given width
-						Vector2 a = p->points[0], b = p->points[1];
-						Vector2 dir = b - a;
-						float len = dir.length();
-						if (len > 0.0001f) {
-							Vector2 nn = Vector2(-dir.y, dir.x) / len * (MAX(p->width, 1.0f) * 0.5f);
-							Color c = _mul(p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1), item_mod);
-							d.set_texture(NULL, false);
-							SWVertex q0 = _vtx(xf, a + nn, 0, 0, c), q1 = _vtx(xf, a - nn, 0, 0, c), q2 = _vtx(xf, b - nn, 0, 0, c), q3 = _vtx(xf, b + nn, 0, 0, c);
-							d.triangle(q0, q1, q2);
-							d.triangle(q0, q2, q3);
-						}
-					}
-				} break;
-
-				case Item::Command::TYPE_POLYGON: {
-					Item::CommandPolygon *p = static_cast<Item::CommandPolygon *>(cmd);
-					SWTexture *tex = storage->sw_texture_owner.getornull(p->texture);
-					d.set_texture(tex, false);
-					int np = p->points.size();
-					int ni = p->count > 0 ? p->count : p->indices.size();
-					if (ni > p->indices.size()) ni = p->indices.size();
-					for (int k = 0; k + 2 < ni; k += 3) {
-						SWVertex v[3];
-						bool ok = true;
-						for (int j = 0; j < 3; j++) {
-							int idx = p->indices[k + j];
-							if (idx < 0 || idx >= np) {
-								ok = false;
-								break;
-							}
-							Color c = p->colors.size() == np ? p->colors[idx] : (p->colors.size() ? p->colors[0] : Color(1, 1, 1, 1));
-							Vector2 uv = p->uvs.size() == np ? p->uvs[idx] : Vector2();
-							v[j] = _vtx(xf, p->points[idx], uv.x * d.tw, uv.y * d.th, _mul(c, item_mod));
-						}
-						if (ok) d.triangle(v[0], v[1], v[2]);
-					}
-				} break;
-
-				case Item::Command::TYPE_CIRCLE: {
-					Item::CommandCircle *c = static_cast<Item::CommandCircle *>(cmd);
-					d.set_texture(NULL, false);
-					Color col = _mul(c->color, item_mod);
-					const int N = 24;
-					SWVertex center = _vtx(xf, c->pos, 0, 0, col);
-					SWVertex prev = _vtx(xf, c->pos + Vector2(c->radius, 0), 0, 0, col);
-					for (int k = 1; k <= N; k++) {
-						float a = Math_TAU * k / N;
-						SWVertex cur = _vtx(xf, c->pos + Vector2(Math::cos(a), Math::sin(a)) * c->radius, 0, 0, col);
-						d.triangle(center, prev, cur);
-						prev = cur;
-					}
-				} break;
-
-				case Item::Command::TYPE_MULTIMESH: {
-					Item::CommandMultiMesh *m = static_cast<Item::CommandMultiMesh *>(cmd);
-					SWMultiMesh *mm = storage->sw_multimesh_owner.getornull(m->multimesh);
-					if (!mm) break;
-					SWMesh *mesh = storage->sw_mesh_owner.getornull(mm->mesh);
-					if (!mesh) break;
-					SWTexture *tex = storage->sw_texture_owner.getornull(m->texture);
-					d.set_texture(tex, false);
-					int count = mm->visible < 0 ? mm->instances : MIN(mm->visible, mm->instances);
-					for (int inst = 0; inst < count; inst++) {
-						Transform2D ixf = xf * mm->xforms[inst];
-						Color ic = _mul(mm->colors[inst], item_mod);
-						for (int s = 0; s < mesh->surfaces.size(); s++) {
-							const SWMeshSurface &surf = mesh->surfaces[s];
-							for (int k = 0; k + 2 < surf.indices.size(); k += 3) {
-								SWVertex v[3];
-								for (int j = 0; j < 3; j++) {
-									int idx = surf.indices[k + j];
-									const Vector2 &uv = surf.uvs[idx];
-									v[j] = _vtx(ixf, surf.vertices[idx], uv.x * d.tw, uv.y * d.th, _mul(surf.colors[idx], ic));
-								}
-								d.triangle(v[0], v[1], v[2]);
-							}
-						}
-					}
-				} break;
-
-				case Item::Command::TYPE_MESH:
-				case Item::Command::TYPE_PARTICLES:
-				case Item::Command::TYPE_CLIP_IGNORE:
-					break;
+				}
+				if (!joined) g_dirty_rects.push_back(r);
 			}
 		}
 	}
+
+	Draw d;
+	d.pix = rt->pix;
+	d.w = w;
+	d.h = h;
+	d.transparent = rt->transparent;
+	d.tex = NULL;
+	d.tpx = NULL;
+	d.tw = d.th = 0;
+	d.wrap = false;
+
+	for (uint32_t k = 0; k < g_dirty_rects.size(); k++) {
+		const SWClip &r = g_dirty_rects[k];
+		if (g_rec_cleared) _fill(rt->pix, w, r, g_rec_clear_px);
+		g_perf_dirty_px += (uint64_t)(r.x1 - r.x0) * (r.y1 - r.y0);
+		g_blit_rects.push_back(r);
+	}
+	g_perf_total_px += (uint64_t)w * h;
+
+	for (uint32_t i = 0; i < g_units.size(); i++) {
+		const SWUnit &u = g_units[i];
+		bool touched = full;
+		for (int ty = u.ty0; ty <= u.ty1 && !touched; ty++) touched = (dirty[ty] & _columns(u, ty)) != 0;
+		if (!touched) continue;
+		if (u.kind == SW_UNIT_SCREEN_EFFECT) {
+			d.clip = u.clip; // once: everything it reads and writes has been redrawn up to here
+			_draw_unit(d, storage, u);
+			continue;
+		}
+		if (u.kind == SW_UNIT_COMMAND && _only_triangles(u.cmd)) {
+			// once as well: repeating a large shape's setup for every changed rectangle costs more than the pixels
+			d.clip = u.box;
+			d.mask = full ? NULL : dirty;
+			_draw_unit(d, storage, u);
+			d.mask = NULL;
+			continue;
+		}
+		for (uint32_t k = 0; k < g_dirty_rects.size(); k++) {
+			const SWClip &r = g_dirty_rects[k];
+			d.clip.x0 = MAX(u.box.x0, r.x0);
+			d.clip.y0 = MAX(u.box.y0, r.y0);
+			d.clip.x1 = MIN(u.box.x1, r.x1);
+			d.clip.y1 = MIN(u.box.y1, r.y1);
+			if (d.clip.x0 < d.clip.x1 && d.clip.y0 < d.clip.y1) _draw_unit(d, storage, u);
+		}
+	}
+	if (g_dirty_check && g_rec_cleared) _dirty_check(d, storage, rt);
+
+	g_prev_rt = rt;
+	g_prev_w = w;
+	g_prev_h = h;
+	g_prev_clear_px = g_rec_clear_px;
+	g_prev_valid = g_rec_cleared;
+	g_rec_cleared = false;
+	g_units.clear();
+	g_spans.clear();
+	g_lights.clear();
 	g_perf.render_us += OS::get_singleton()->get_ticks_usec() - t_start;
 	g_perf.renders++;
 }
@@ -1502,10 +2298,11 @@ void RasterizerSW::take_perf(uint64_t &r_render_us, uint32_t &r_renders, uint64_
 	if (r_renders == 0xdeadbeef) {}
 	if (g_perf.renders && (getenv("PT_PERF") || getenv("PT_MEMLOG"))) {
 		fprintf(stderr, "pt: draw/frame: items-cmds line %u rect %u nine %u prim %u poly %u mm %u | rect-path %llu rects %llu px | tri-path %llu tris %llu bbox-px\n", g_perf.cmds[0] / g_perf.renders, g_perf.cmds[2] / g_perf.renders, g_perf.cmds[3] / g_perf.renders, g_perf.cmds[4] / g_perf.renders, g_perf.cmds[5] / g_perf.renders, g_perf.cmds[7] / g_perf.renders, (unsigned long long)(g_perf.rect_n / g_perf.renders), (unsigned long long)(g_perf.rect_px / g_perf.renders), (unsigned long long)(g_perf.tri_n / g_perf.renders), (unsigned long long)(g_perf.tri_px / g_perf.renders));
-		fprintf(stderr, "pt: draw/call: items %u (culled %u) rejected-rects %u | texture conversions %u = %llu us | rect fills %llu us | per call %u calls\n", g_perf.items / g_perf.renders, g_perf.items_culled / g_perf.renders, g_perf.rejected / g_perf.renders, g_perf_tex_n, (unsigned long long)g_perf_tex_us, (unsigned long long)g_perf.rect_us, g_perf.renders);
+		fprintf(stderr, "pt: draw/call: items %u (culled %u) rejected-rects %u | texture conversions %u = %llu us | rect fills %llu us | triangles %llu us | %u frames, redrawn %u%% of the pixels\n", g_perf.items / g_perf.renders, g_perf.items_culled / g_perf.renders, g_perf.rejected / g_perf.renders, g_perf_tex_n, (unsigned long long)g_perf_tex_us, (unsigned long long)g_perf.rect_us, (unsigned long long)g_perf.tri_us, g_perf.renders, (unsigned)(g_perf_total_px ? g_perf_dirty_px * 100 / g_perf_total_px : 0));
 	}
 	memset(g_perf.cmds, 0, sizeof(g_perf.cmds));
 	g_perf.rect_us = g_perf.tri_us = 0;
+	g_perf_dirty_px = g_perf_total_px = 0;
 	g_perf.items = g_perf.items_culled = g_perf.rejected = 0;
 	g_perf_tex_us = 0;
 	g_perf_tex_n = 0;
@@ -1541,6 +2338,7 @@ static int g_fw = 640, g_fh = 480; // size of the frame handed to the display dr
 static int g_screen_w = 480, g_screen_h = 432;
 static int g_off_x = 80, g_off_y = 24;
 static bool g_frame_dirty = false;
+static bool g_blit_all = true; // the frame buffer does not hold the last picture: copy everything
 static uint64_t g_frame_no = 0;
 
 void RasterizerSW::set_screen_size(int p_w, int p_h, int p_frame_w, int p_frame_h) {
@@ -1551,6 +2349,7 @@ void RasterizerSW::set_screen_size(int p_w, int p_h, int p_frame_w, int p_frame_
 	g_off_x = (g_fw - g_screen_w) / 2;
 	g_off_y = (g_fh - g_screen_h) / 2;
 	memset(g_frame, 0, sizeof(g_frame));
+	g_blit_all = true;
 }
 
 const uint16_t *RasterizerSW::get_frame(int &r_w, int &r_h) {
@@ -1615,6 +2414,8 @@ RasterizerSW::~RasterizerSW() {
 void RasterizerSW::initialize() {
 	print_line("Software 2D rasterizer (no GL)");
 	g_perf_on = getenv("PT_PERF") || getenv("PT_MEMLOG");
+	g_full_redraw = getenv("PT_FULLREDRAW") != NULL;
+	g_dirty_check = getenv("PT_DIRTYCHECK") != NULL;
 	if (getenv("PT_SELFTEST")) {
 		_selftest_triangles();
 		_selftest_rects();
@@ -1622,18 +2423,48 @@ void RasterizerSW::initialize() {
 }
 
 void RasterizerSW::set_current_render_target(RID p_render_target) {
-	canvas.state->rt = storage.sw_rt_owner.getornull(p_render_target);
+	SWRenderTarget *next = storage.sw_rt_owner.getornull(p_render_target);
+	if (g_rec_rt && g_rec_rt != next) _flush(&storage);
+	canvas.state->rt = next;
 }
 
+/* the clear is done by _flush, for the tiles that are redrawn */
 void RasterizerSW::clear_render_target(const Color &p_color) {
 	SWRenderTarget *rt = canvas.state->rt;
 	if (!rt || !rt->pix) return;
-	uint32_t px = PX_MAKE(_clamp255(p_color.r), _clamp255(p_color.g), _clamp255(p_color.b), _clamp255(p_color.a));
-	size_t n = (size_t)rt->width * rt->height;
-	for (size_t i = 0; i < n; i++) rt->pix[i] = px;
+	g_rec_rt = rt;
+	g_rec_cleared = true;
+	g_rec_clear_px = PX_MAKE(_clamp255(p_color.r), _clamp255(p_color.g), _clamp255(p_color.b), _clamp255(p_color.a));
+}
+
+/* copy an area of the target to the frame at an integer zoom k */
+static void _blit_area(const SWRenderTarget *rt, const SWClip &a, int k, int fx_base, int fy_base) {
+	int n = a.x1 - a.x0;
+	for (int sy = a.y0; sy < a.y1; sy++) {
+		uint16_t *first = g_frame + (size_t)(fy_base + sy * k) * g_fw + fx_base + a.x0 * k;
+		uint16_t *drow = first;
+		const uint32_t *srow = rt->pix + (size_t)sy * rt->width + a.x0;
+		if (k == 1) {
+			int left = n;
+			if (((uintptr_t)drow & 2) && left) {
+				*drow++ = _rgb565(*srow++);
+				left--;
+			}
+			uint32_t *pair = (uint32_t *)drow; // two pixels per write (little endian)
+			for (; left >= 2; left -= 2, srow += 2) *pair++ = (uint32_t)_rgb565(srow[0]) | ((uint32_t)_rgb565(srow[1]) << 16);
+			if (left) *(uint16_t *)pair = _rgb565(*srow);
+			continue;
+		}
+		for (int sx = 0; sx < n; sx++) {
+			uint16_t v = _rgb565(srow[sx]);
+			for (int j = 0; j < k; j++) *drow++ = v;
+		}
+		for (int j = 1; j < k; j++) memcpy(first + (size_t)j * g_fw, first, (size_t)n * k * 2);
+	}
 }
 
 void RasterizerSW::blit_render_target_to_screen(RID p_render_target, const Rect2 &p_screen_rect, int p_screen) {
+	_flush(&storage);
 	uint64_t t0 = OS::get_singleton()->get_ticks_usec();
 	SWRenderTarget *rt = storage.sw_rt_owner.getornull(p_render_target);
 	if (!rt || !rt->pix) return;
@@ -1643,29 +2474,23 @@ void RasterizerSW::blit_render_target_to_screen(RID p_render_target, const Rect2
 	int sw = rt->width, sh = rt->height;
 	bool integer = (dw % sw == 0) && (dh % sh == 0) && (dw / sw == dh / sh);
 	int fx_base = dx0 + g_off_x, fy_base = dy0 + g_off_y;
+	static SWRenderTarget *last_rt = NULL;
+	static int last_x = 0, last_y = 0, last_w = 0, last_h = 0;
+	if (rt != last_rt || fx_base != last_x || fy_base != last_y || dw != last_w || dh != last_h) g_blit_all = true;
+	last_rt = rt;
+	last_x = fx_base;
+	last_y = fy_base;
+	last_w = dw;
+	last_h = dh;
 	if (integer && fx_base >= 0 && fx_base + dw <= g_fw && fy_base >= 0 && fy_base + dh <= g_fh) {
-		// integer zoom: convert every source pixel once, repeat it k times along the row, repeat the row k times
 		int k = dw / sw;
-		for (int sy = 0; sy < sh; sy++) {
-			uint16_t *drow = g_frame + (size_t)(fy_base + sy * k) * g_fw + fx_base;
-			const uint32_t *srow = rt->pix + (size_t)sy * sw;
-			if (k == 3) {
-				for (int sx = 0; sx < sw; sx++) {
-					uint16_t v = _rgb565(srow[sx]);
-					drow[0] = v;
-					drow[1] = v;
-					drow[2] = v;
-					drow += 3;
-				}
-			} else {
-				for (int sx = 0; sx < sw; sx++) {
-					uint16_t v = _rgb565(srow[sx]);
-					for (int j = 0; j < k; j++) *drow++ = v;
-				}
-			}
-			uint16_t *first = g_frame + (size_t)(fy_base + sy * k) * g_fw + fx_base;
-			for (int j = 1; j < k; j++) memcpy(first + (size_t)j * g_fw, first, (size_t)dw * 2);
+		if (g_blit_all) {
+			SWClip all = { 0, 0, sw, sh };
+			_blit_area(rt, all, k, fx_base, fy_base);
+		} else {
+			for (uint32_t i = 0; i < g_blit_rects.size(); i++) _blit_area(rt, g_blit_rects[i], k, fx_base, fy_base);
 		}
+		g_blit_all = false;
 	} else {
 		static Vector<int> xmap_v;
 		if (xmap_v.size() < dw) xmap_v.resize(dw);
@@ -1690,6 +2515,7 @@ void RasterizerSW::blit_render_target_to_screen(RID p_render_target, const Rect2
 			}
 		}
 	}
+	g_blit_rects.clear();
 	g_frame_dirty = true;
 	g_perf.blit_us += OS::get_singleton()->get_ticks_usec() - t0;
 	g_perf.blits++;
@@ -1738,5 +2564,6 @@ void RasterizerSW::set_boot_image(const Ref<Image> &p_image, const Color &p_colo
 		}
 	}
 	g_frame_dirty = false;
+	g_blit_all = true;
 	OS::get_singleton()->swap_buffers();
 }

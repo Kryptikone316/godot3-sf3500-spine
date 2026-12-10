@@ -1,6 +1,7 @@
 #include "audio_driver_sf3500.h"
 
 #include "core/os/os.h"
+#include "fpu.h"
 #include "glue/hwaudio.hpp"
 
 static uint64_t g_mix_us = 0, g_mix_max = 0;
@@ -35,6 +36,7 @@ Error AudioDriverSF3500::init() {
 void AudioDriverSF3500::thread_func(void *p_udata) {
 
 	AudioDriverSF3500 *ad = (AudioDriverSF3500 *)p_udata;
+	pt_flush_denormals();
 
 	while (!ad->exit_thread) {
 

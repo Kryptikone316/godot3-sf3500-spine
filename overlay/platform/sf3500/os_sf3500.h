@@ -46,6 +46,8 @@ class OS_SF3500 : public OS_Unix {
 
 	void _poll_pad();
 	void _scripted_pad();
+	void _apply_pad(unsigned int now);
+	bool scene_hook_done;
 
 	virtual void delete_main_loop();
 

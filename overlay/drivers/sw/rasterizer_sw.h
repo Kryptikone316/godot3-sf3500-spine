@@ -2,7 +2,9 @@
  * 2D games on devices without a GPU. Textures stay in memory as RGBA8, render
  * targets are RGBA8 buffers, canvas items are drawn with nearest sampling and
  * the same pixel-snapping rule as the GLES2 backend (vertex = floor(v + 0.5)).
- * Not supported: 3D, lights/shadows, shaders/materials, filtering, skeletons. */
+ * Lights only work on "light only" items (the usual way to build a mask or wipe effect): MIX lights, no shadows.
+ * Only the screen tiles whose content changed since the last frame are redrawn.
+ * Not supported: 3D, lighting of normal items, shadows, running shaders, filtering, skeletons. */
 #ifndef RASTERIZER_SW_H
 #define RASTERIZER_SW_H
 
@@ -21,6 +23,7 @@ struct SWMeshSurface {
 
 struct SWMesh : public RID_Data {
 	Vector<SWMeshSurface> surfaces;
+	Rect2 bounds;
 };
 
 struct SWMultiMesh : public RID_Data {
@@ -35,12 +38,42 @@ struct SWMultiMesh : public RID_Data {
 	Vector<Color> colors;
 };
 
+/* Shaders are not run. What the canvas needs to know about a material is read from its shader code. */
+enum {
+	SW_SHADER_LIGHT_ONLY = 1, // "render_mode light_only": the item is only visible where a 2D light reaches it
+	SW_SHADER_READS_SCREEN = 2, // a SCREEN_TEXTURE effect: never drawn as a plain sprite, see sw_screen_effects.h
+};
+
+struct SWShader : public RID_Data {
+	String code;
+	int kind;
+	SWShader() { kind = 0; }
+};
+
+struct SWMaterial : public RID_Data {
+	RID shader;
+	Map<StringName, Variant> params;
+};
+
 class RasterizerStorageSW : public RasterizerStorageDummy {
 public:
 	mutable RID_Owner<SWTexture> sw_texture_owner;
 	mutable RID_Owner<SWRenderTarget> sw_rt_owner;
 	mutable RID_Owner<SWMesh> sw_mesh_owner;
 	mutable RID_Owner<SWMultiMesh> sw_multimesh_owner;
+	mutable RID_Owner<SWShader> sw_shader_owner;
+	mutable RID_Owner<SWMaterial> sw_material_owner;
+
+	/* SHADER / MATERIAL API */
+	RID shader_create();
+	void shader_set_code(RID p_shader, const String &p_code);
+	String shader_get_code(RID p_shader) const;
+	RID material_create();
+	void material_set_shader(RID p_material, RID p_shader);
+	RID material_get_shader(RID p_material) const;
+	void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value);
+	Variant material_get_param(RID p_material, const StringName &p_param) const;
+	int material_kind(RID p_material) const; // SW_SHADER_* bits
 
 	/* TEXTURE API */
 	RID texture_create();
@@ -61,6 +94,8 @@ public:
 	/* MESH API (2D surfaces only; CPUParticles2D draws through a multimesh of quads) */
 	RID mesh_create();
 	void mesh_add_surface(RID p_mesh, uint32_t p_format, VS::PrimitiveType p_primitive, const PoolVector<uint8_t> &p_array, int p_vertex_count, const PoolVector<uint8_t> &p_index_array, int p_index_count, const AABB &p_aabb, const Vector<PoolVector<uint8_t> > &p_blend_shapes = Vector<PoolVector<uint8_t> >(), const Vector<AABB> &p_bone_aabbs = Vector<AABB>());
+
+	void mesh_clear(RID p_mesh);
 
 	RID multimesh_create();
 	void multimesh_allocate(RID p_multimesh, int p_instances, VS::MultimeshTransformFormat p_transform_format, VS::MultimeshColorFormat p_color_format, VS::MultimeshCustomDataFormat p_data = VS::MULTIMESH_CUSTOM_DATA_NONE);

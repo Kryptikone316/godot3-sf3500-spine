@@ -4,6 +4,8 @@
 #           SF3500_TC=<toolchain root, the folder that has bin/mips-mti-linux-gnu-gcc and mipsel-buildroot-linux-gnu/sysroot>
 #   host:   native x86-64 build of the same platform for tests (fake display/audio, screenshots, scripted pad)
 # PYTHON must be a python3 with SCons installed (default: python3). Output: godot/bin/
+# PT_PGO=generate|use (sf3500): profile-guided build. Build with "generate", play the game with that binary (qemu-user
+# on the build machine will do; the counts are written next to the object files when it exits), then build with "use".
 set -e
 cd "$(dirname "$0")"
 W=$PWD
@@ -20,6 +22,12 @@ fi
 : "${SF3500_TC:?set SF3500_TC to the toolchain root}"
 SYSROOT=$SF3500_TC/mipsel-buildroot-linux-gnu/sysroot
 ARCH="-mips32r2 -mtune=74kc -mhard-float -EL --sysroot=$SYSROOT"
+case "${PT_PGO:-}" in
+    "") ;;
+    generate) find . -name "*.gcda" -delete; ARCH="$ARCH -fprofile-generate" ;;
+    use) ARCH="$ARCH -fprofile-use -fprofile-correction" ;;
+    *) echo "PT_PGO is generate or use" >&2; exit 1 ;;
+esac
 # scons calls plain ar/ranlib/strip: point those names at the cross tools
 mkdir -p "$W/build-tools"
 for t in ar nm objdump ranlib strip; do ln -sf "$SF3500_TC/bin/mips-mti-linux-gnu-$t" "$W/build-tools/$t"; done

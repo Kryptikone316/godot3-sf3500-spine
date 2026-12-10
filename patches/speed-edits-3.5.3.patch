@@ -1,0 +1,451 @@
+--- a/servers/visual/visual_server_canvas.cpp
++++ b/servers/visual/visual_server_canvas.cpp
+@@ -34,19 +34,27 @@
+ #include "visual_server_viewport.h"
+ 
+ static const int z_range = VS::CANVAS_ITEM_Z_MAX - VS::CANVAS_ITEM_Z_MIN + 1;
++// sf3500: which depth levels hold something, so that the two 8192-entry lists stay empty between uses instead of
++// being cleared and walked in full each time (64 kB of writes per canvas layer per frame)
++static uint32_t pt_z_used[(z_range + 31) / 32];
++static int pt_z_take() {
++	for (int w = 0; w < (z_range + 31) / 32; w++) {
++		if (pt_z_used[w]) {
++			int b = __builtin_ctz(pt_z_used[w]);
++			pt_z_used[w] &= pt_z_used[w] - 1;
++			return w * 32 + b;
++		}
++	}
++	return -1;
++}
+ 
+ void VisualServerCanvas::_render_canvas_item_tree(Item *p_canvas_item, const Transform2D &p_transform, const Rect2 &p_clip_rect, const Color &p_modulate, RasterizerCanvas::Light *p_lights) {
+-	memset(z_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
+-	memset(z_last_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
+-
+ 	_render_canvas_item(p_canvas_item, p_transform, p_clip_rect, Color(1, 1, 1, 1), 0, z_list, z_last_list, nullptr, nullptr);
+ 
+ 	VSG::canvas_render->canvas_render_items_begin(p_modulate, p_lights, p_transform);
+-	for (int i = 0; i < z_range; i++) {
+-		if (!z_list[i]) {
+-			continue;
+-		}
++	for (int i = pt_z_take(); i >= 0; i = pt_z_take()) {
+ 		VSG::canvas_render->canvas_render_items(z_list[i], VS::CANVAS_ITEM_Z_MIN + i, p_modulate, p_lights, p_transform);
++		z_list[i] = z_last_list[i] = nullptr;
+ 	}
+ 	VSG::canvas_render->canvas_render_items_end();
+ }
+@@ -191,6 +199,7 @@
+ 
+ 		} else {
+ 			z_list[zidx] = ci;
++			pt_z_used[zidx >> 5] |= 1u << (zidx & 31);
+ 			z_last_list[zidx] = ci;
+ 		}
+ 
+@@ -246,28 +255,19 @@
+ 	}
+ 
+ 	if (!has_mirror) {
+-		static const int z_range = VS::CANVAS_ITEM_Z_MAX - VS::CANVAS_ITEM_Z_MIN + 1;
+-		RasterizerCanvas::Item *z_list[z_range];
+-		RasterizerCanvas::Item *z_last_list[z_range];
+-
+-		memset(z_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
+-		memset(z_last_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
+-
+ 		for (int i = 0; i < l; i++) {
+ 			_render_canvas_item(ci[i].item, p_transform, p_clip_rect, Color(1, 1, 1, 1), 0, z_list, z_last_list, nullptr, nullptr);
+ 		}
+ 
+ 		VSG::canvas_render->canvas_render_items_begin(p_canvas->modulate, p_lights, p_transform);
+-		for (int i = 0; i < z_range; i++) {
+-			if (!z_list[i]) {
+-				continue;
+-			}
++		for (int i = pt_z_take(); i >= 0; i = pt_z_take()) {
+ 
+ 			if (p_masked_lights) {
+ 				_light_mask_canvas_items(VS::CANVAS_ITEM_Z_MIN + i, z_list[i], p_masked_lights, p_canvas_layer_id);
+ 			}
+ 
+ 			VSG::canvas_render->canvas_render_items(z_list[i], VS::CANVAS_ITEM_Z_MIN + i, p_canvas->modulate, p_lights, p_transform);
++			z_list[i] = z_last_list[i] = nullptr;
+ 		}
+ 		VSG::canvas_render->canvas_render_items_end();
+ 	} else {
+@@ -1410,6 +1410,8 @@
+ VisualServerCanvas::VisualServerCanvas() {
+ 	z_list = (RasterizerCanvas::Item **)memalloc(z_range * sizeof(RasterizerCanvas::Item *));
+ 	z_last_list = (RasterizerCanvas::Item **)memalloc(z_range * sizeof(RasterizerCanvas::Item *));
++	memset(z_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
++	memset(z_last_list, 0, z_range * sizeof(RasterizerCanvas::Item *));
+ 
+ 	disable_scale = false;
+ }
+--- a/servers/audio_server.cpp
++++ b/servers/audio_server.cpp
+@@ -294,6 +294,9 @@
+ #endif
+ }
+ 
++// sf3500: the per-sample peak search is only needed to switch idle channels off, or when a script reads the meters
++static bool pt_want_peaks = false;
++
+ void AudioServer::_mix_step() {
+ 	bool solo_mode = false;
+ 
+@@ -352,6 +355,11 @@
+ 			}
+ 		}
+ 
++		// sf3500: a muted bus ends up as silence, so neither its effects nor its send are worth computing
++		if (i > 0 && bus->mute && !solo_mode) {
++			continue;
++		}
++
+ 		//process effects
+ 		if (!bus->bypass) {
+ 			for (int j = 0; j < bus->effects.size(); j++) {
+@@ -423,6 +431,13 @@
+ 			}
+ 
+ 			//apply volume and compute peak
++			if (bus->channels[k].used && !pt_want_peaks) {
++				if (volume != 1.0f) {
++					for (uint32_t j = 0; j < buffer_size; j++) {
++						buf[j] *= volume;
++					}
++				}
++			} else {
+ 			for (uint32_t j = 0; j < buffer_size; j++) {
+ 				buf[j] *= volume;
+ 
+@@ -437,6 +452,7 @@
+ 			}
+ 
+ 			bus->channels.write[k].peak_volume = AudioFrame(Math::linear2db(peak.l + AUDIO_PEAK_OFFSET), Math::linear2db(peak.r + AUDIO_PEAK_OFFSET));
++			}
+ 
+ 			if (!bus->channels[k].used) {
+ 				//see if any audio is contained, because channel was not used
+@@ -888,12 +904,14 @@
+ }
+ 
+ float AudioServer::get_bus_peak_volume_left_db(int p_bus, int p_channel) const {
++	pt_want_peaks = true;
+ 	ERR_FAIL_INDEX_V(p_bus, buses.size(), 0);
+ 	ERR_FAIL_INDEX_V(p_channel, buses[p_bus]->channels.size(), 0);
+ 
+ 	return buses[p_bus]->channels[p_channel].peak_volume.l;
+ }
+ float AudioServer::get_bus_peak_volume_right_db(int p_bus, int p_channel) const {
++	pt_want_peaks = true;
+ 	ERR_FAIL_INDEX_V(p_bus, buses.size(), 0);
+ 	ERR_FAIL_INDEX_V(p_channel, buses[p_bus]->channels.size(), 0);
+ 
+--- a/servers/audio/audio_stream.cpp
++++ b/servers/audio/audio_stream.cpp
+@@ -46,12 +46,36 @@
+ 	mix_offset = 0;
+ }
+ 
++// sf3500: set while a player whose output is muted is mixed: keep its place in the stream, skip the resampling
++bool pt_mix_silent = false;
++
+ void AudioStreamPlaybackResampled::mix(AudioFrame *p_buffer, float p_rate_scale, int p_frames) {
+ 	float target_rate = AudioServer::get_singleton()->get_mix_rate();
+ 	float global_rate_scale = AudioServer::get_singleton()->get_global_rate_scale();
+ 
+ 	uint64_t mix_increment = uint64_t(((get_stream_sampling_rate() * p_rate_scale) / double(target_rate * global_rate_scale)) * double(FP_LEN));
+ 
++	if (pt_mix_silent) {
++		for (int i = 0; i < p_frames; i++) {
++			p_buffer[i] = AudioFrame(0, 0);
++		}
++		mix_offset += mix_increment * p_frames;
++		while ((mix_offset >> FP_BITS) >= INTERNAL_BUFFER_LEN) {
++			for (int j = 0; j < CUBIC_INTERP_HISTORY; j++) {
++				internal_buffer[j] = internal_buffer[INTERNAL_BUFFER_LEN + j];
++			}
++			if (is_playing()) {
++				_mix_internal(internal_buffer + 4, INTERNAL_BUFFER_LEN);
++			} else {
++				for (int j = 0; j < INTERNAL_BUFFER_LEN; ++j) {
++					internal_buffer[j + 4] = AudioFrame(0, 0);
++				}
++			}
++			mix_offset -= (INTERNAL_BUFFER_LEN << FP_BITS);
++		}
++		return;
++	}
++
+ 	for (int i = 0; i < p_frames; i++) {
+ 		uint32_t idx = CUBIC_INTERP_HISTORY + uint32_t(mix_offset >> FP_BITS);
+ 		//standard cubic interpolation (great quality/performance ratio)
+--- a/scene/audio/audio_stream_player.cpp
++++ b/scene/audio/audio_stream_player.cpp
+@@ -65,6 +65,18 @@
+ 	}
+ }
+ 
++extern bool pt_mix_silent; // sf3500, see AudioStreamPlaybackResampled::mix
++
++static bool pt_bus_silent(const StringName &p_bus) {
++	AudioServer *server = AudioServer::get_singleton();
++	for (int i = 0; i < server->get_bus_count(); i++) {
++		if (server->is_bus_solo(i)) {
++			return false;
++		}
++	}
++	return server->is_bus_mute(0) || server->is_bus_mute(server->thread_find_bus_index(p_bus));
++}
++
+ void AudioStreamPlayer::_mix_internal(bool p_fadeout) {
+ 	//get data
+ 	AudioFrame *buffer = mix_buffer.ptrw();
+@@ -75,7 +87,14 @@
+ 		buffer_size = MIN(buffer_size, 128);
+ 	}
+ 
++	bool silent = pt_bus_silent(bus);
++	pt_mix_silent = silent;
+ 	stream_playback->mix(buffer, pitch_scale, buffer_size);
++	pt_mix_silent = false;
++	if (silent) {
++		mix_volume_db = p_fadeout ? -80.0 : volume_db;
++		return;
++	}
+ 
+ 	//multiply volume interpolating to avoid clicks if this changes
+ 	float target_volume = p_fadeout ? -80.0 : volume_db;
+--- a/modules/stb_vorbis/audio_stream_ogg_vorbis.cpp
++++ b/modules/stb_vorbis/audio_stream_ogg_vorbis.cpp
+@@ -32,9 +32,70 @@
+ 
+ #include "core/os/file_access.h"
+ 
++// sf3500: a game may keep two players on one piece of music (a normal and a muffled copy, say). The last decoded
++// blocks are kept, so the second player copies them instead of decoding the same audio again.
++// PT_AUDIOCHECK=1: decode anyway and compare (=seek: seek before each comparison).
++#define PT_BLOCK 256
++#define PT_BLOCKS 8
++static struct PTBlock {
++	const void *data;
++	uint32_t pos;
++	AudioFrame frames[PT_BLOCK];
++} pt_cache[PT_BLOCKS];
++static int pt_cache_next = 0;
++
++static void pt_cache_forget(const void *p_data) {
++	for (int i = 0; i < PT_BLOCKS; i++) {
++		if (pt_cache[i].data == p_data) {
++			pt_cache[i].data = nullptr;
++		}
++	}
++}
++
+ void AudioStreamPlaybackOGGVorbis::_mix_internal(AudioFrame *p_buffer, int p_frames) {
+ 	ERR_FAIL_COND(!active);
+ 
++	if (p_frames == PT_BLOCK) {
++		for (int i = 0; i < PT_BLOCKS; i++) {
++			if (pt_cache[i].data != vorbis_stream->data || pt_cache[i].pos != frames_mixed) {
++				continue;
++			}
++			memcpy(p_buffer, pt_cache[i].frames, sizeof(pt_cache[i].frames));
++			static const char *check = getenv("PT_AUDIOCHECK");
++			if (check) {
++				if (pt_behind || check[0] == 's') {
++					stb_vorbis_seek(ogg_stream, frames_mixed);
++					pt_behind = false;
++				}
++				static AudioFrame own[PT_BLOCK];
++				int got = stb_vorbis_get_samples_float_interleaved(ogg_stream, 2, (float *)own, PT_BLOCK * 2);
++				if (vorbis_stream->channels == 1) {
++					for (int j = 0; j < got; j++) {
++						own[j].r = own[j].l;
++					}
++				}
++				static uint32_t blocks = 0, differ = 0;
++				blocks++;
++				if (got != PT_BLOCK || memcmp(own, p_buffer, sizeof(own)) != 0) {
++					differ++;
++				}
++				if (blocks % 500 == 0 || (differ && differ < 5)) {
++					fprintf(stderr, "pt: audiocheck: %u shared blocks, %u differ\n", blocks, differ);
++				}
++			} else {
++				pt_behind = true;
++			}
++			frames_mixed += PT_BLOCK;
++			return;
++		}
++	}
++	if (pt_behind) {
++		stb_vorbis_seek(ogg_stream, frames_mixed);
++		pt_behind = false;
++	}
++	const uint32_t start_pos = frames_mixed;
++	const int start_loops = loops;
++
+ 	int todo = p_frames;
+ 
+ 	int start_buffer = 0;
+@@ -72,6 +133,15 @@
+ 			}
+ 		}
+ 	}
++
++	// only whole blocks that neither looped nor ran out are worth keeping
++	if (p_frames == PT_BLOCK && active && loops == start_loops && frames_mixed == start_pos + PT_BLOCK) {
++		PTBlock &b = pt_cache[pt_cache_next];
++		pt_cache_next = (pt_cache_next + 1) % PT_BLOCKS;
++		b.data = vorbis_stream->data;
++		b.pos = start_pos;
++		memcpy(b.frames, p_buffer, sizeof(b.frames));
++	}
+ }
+ 
+ float AudioStreamPlaybackOGGVorbis::get_stream_sampling_rate() {
+@@ -110,6 +180,7 @@
+ 	frames_mixed = uint32_t(vorbis_stream->sample_rate * p_time);
+ 
+ 	stb_vorbis_seek(ogg_stream, frames_mixed);
++	pt_behind = false;
+ }
+ 
+ AudioStreamPlaybackOGGVorbis::~AudioStreamPlaybackOGGVorbis() {
+@@ -119,6 +190,19 @@
+ 	}
+ }
+ 
++// sf3500: setting a player's stream builds a decoder, which takes milliseconds here, and a game may do that for every
++// footstep. Decoders of short sounds are kept and handed out again once nothing else holds them.
++#define PT_SPARES 16
++#define PT_SPARE_MAX_BYTES (64 * 1024)
++static Ref<AudioStreamPlaybackOGGVorbis> pt_spares[PT_SPARES];
++static int pt_spare_next = 0;
++
++void pt_vorbis_forget_spares() {
++	for (int i = 0; i < PT_SPARES; i++) {
++		pt_spares[i].unref();
++	}
++}
++
+ Ref<AudioStreamPlayback> AudioStreamOGGVorbis::instance_playback() {
+ 	Ref<AudioStreamPlaybackOGGVorbis> ovs;
+ 
+@@ -127,6 +211,19 @@
+ 			"to it. AudioStreamOGGVorbis should not be created from the "
+ 			"inspector or with `.new()`. Instead, load an audio file.");
+ 
++	if (data_len <= PT_SPARE_MAX_BYTES) {
++		for (int i = 0; i < PT_SPARES; i++) {
++			if (pt_spares[i].is_valid() && pt_spares[i]->vorbis_stream.ptr() == this && pt_spares[i]->reference_get_count() == 1) {
++				ovs = pt_spares[i];
++				ovs->frames_mixed = 0;
++				ovs->active = false;
++				ovs->loops = 0;
++				ovs->pt_behind = true; // seek before the first block
++				return ovs;
++			}
++		}
++	}
++
+ 	ovs.instance();
+ 	ovs->vorbis_stream = Ref<AudioStreamOGGVorbis>(this);
+ 	ovs->ogg_alloc.alloc_buffer = (char *)AudioServer::get_singleton()->audio_data_alloc(decode_mem_size);
+@@ -142,6 +239,10 @@
+ 		ERR_FAIL_COND_V(!ovs->ogg_stream, Ref<AudioStreamPlaybackOGGVorbis>());
+ 	}
+ 
++	if (data_len <= PT_SPARE_MAX_BYTES) {
++		pt_spares[pt_spare_next] = ovs;
++		pt_spare_next = (pt_spare_next + 1) % PT_SPARES;
++	}
+ 	return ovs;
+ }
+ 
+@@ -151,6 +252,7 @@
+ 
+ void AudioStreamOGGVorbis::clear_data() {
+ 	if (data) {
++		pt_cache_forget(data);
+ 		AudioServer::get_singleton()->audio_data_free(data);
+ 		data = nullptr;
+ 		data_len = 0;
+--- a/modules/stb_vorbis/audio_stream_ogg_vorbis.h
++++ b/modules/stb_vorbis/audio_stream_ogg_vorbis.h
+@@ -46,6 +46,7 @@
+ 	uint32_t frames_mixed;
+ 	bool active;
+ 	int loops;
++	bool pt_behind = false; // sf3500: blocks were taken from the cache, the decoder has to seek before it decodes again
+ 
+ 	friend class AudioStreamOGGVorbis;
+ 
+--- a/modules/stb_vorbis/register_types.cpp
++++ b/modules/stb_vorbis/register_types.cpp
+@@ -48,5 +48,8 @@
+ 	ClassDB::register_class<AudioStreamOGGVorbis>();
+ }
+ 
++void pt_vorbis_forget_spares(); // sf3500, audio_stream_ogg_vorbis.cpp
++
+ void unregister_stb_vorbis_types() {
++	pt_vorbis_forget_spares();
+ }
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -2186,6 +2186,9 @@
+ }
+ 
+ // For performance metrics.
++// sf3500: running totals read by the platform's performance log
++uint64_t pt_time_physics = 0, pt_time_idle = 0, pt_time_draw = 0;
++uint32_t pt_physics_steps_done = 0;
+ static uint64_t physics_process_max = 0;
+ static uint64_t idle_process_max = 0;
+ 
+@@ -2285,6 +2288,8 @@
+ 		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
+ 		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
+ 		Engine::get_singleton()->_physics_frames++;
++		pt_time_physics += OS::get_singleton()->get_ticks_usec() - physics_begin;
++		pt_physics_steps_done++;
+ 
+ 		Engine::get_singleton()->_in_physics = false;
+ 	}
+@@ -2301,6 +2306,7 @@
+ 	visual_server_callbacks->flush();
+ 	message_queue->flush();
+ 
++	uint64_t pt_draw_begin = OS::get_singleton()->get_ticks_usec();
+ 	VisualServer::get_singleton()->sync(); //sync if still drawing from previous frames.
+ 
+ 	if (OS::get_singleton()->can_draw() && VisualServer::get_singleton()->is_render_loop_enabled()) {
+@@ -2334,6 +2340,8 @@
+ 
+ 	// profiler timing information
+ 	idle_process_ticks = OS::get_singleton()->get_ticks_usec() - idle_begin;
++	pt_time_idle += idle_process_ticks;
++	pt_time_draw += OS::get_singleton()->get_ticks_usec() - pt_draw_begin;
+ 	idle_process_max = MAX(idle_process_ticks, idle_process_max);
+ 	uint64_t frame_time = OS::get_singleton()->get_ticks_usec() - raw_ticks_at_start;
+ 
+--- a/servers/physics_2d/space_2d_sw.cpp
++++ b/servers/physics_2d/space_2d_sw.cpp
+@@ -1229,6 +1229,12 @@
+ 			return area2_pair;
+ 		} else {
+ 			Body2DSW *body_b = static_cast<Body2DSW *>(p_object_B);
++			// sf3500: bit 31 of an area's mask means "moving bodies only". nodes.ini sets it where a game's script only
++			// ever looks for the player, so that a sweeping cone is not tested against every wall tile 60 times a second.
++			if ((area_a->get_collision_mask() & 0x80000000u) && body_b->get_mode() == Physics2DServer::BODY_MODE_STATIC) {
++				self->collision_pairs--;
++				return nullptr;
++			}
+ 			AreaPair2DSW *area_pair = memnew(AreaPair2DSW(body_b, p_subindex_B, area_a, p_subindex_A));
+ 			return area_pair;
+ 		}

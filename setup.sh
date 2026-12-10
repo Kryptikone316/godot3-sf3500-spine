@@ -19,6 +19,8 @@ mkdir godot
 tar xzf "$TAR" -C godot --strip-components=1
 [ -f godot/platform/server/detect.py ] || { echo "that does not look like the Godot source" >&2; exit 1; }
 patch -d godot -p1 < patches/stock-godot-edits.patch
+patch -d godot -p1 < "patches/speed-edits-$VER.patch"   # less work for the CPU: sound, canvas layers, timing log
+[ ! -f "patches/speed-edits-physics-$VER.patch" ] || patch -d godot -p1 < "patches/speed-edits-physics-$VER.patch"   # 3.5.3 only: no pair re-check when a layer or mask is set to the value it has
 cp -r overlay/. godot/
 cp godot/platform/server/logo.png godot/platform/sf3500/logo.png   # the platform needs a logo file; reuse stock Godot's
 if [ -n "${EXTRA_OVERLAY:-}" ]; then cp -r "$EXTRA_OVERLAY"/. godot/; fi

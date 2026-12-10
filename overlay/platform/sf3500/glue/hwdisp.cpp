@@ -154,7 +154,9 @@ void hwdisp_deinit(void) {
     if (p_deinit) p_deinit();
     if (g_pad_buf) { free(g_pad_buf); g_pad_buf = NULL; g_pad_cap = 0; g_pad_w = 0; g_pad_h = 0; }
     if (g_near_buf) { free(g_near_buf); g_near_buf = NULL; }
-    if (g_handle) { dlclose(g_handle); g_handle = NULL; }
+    /* No dlclose: the driver has threads of its own that may outlive its deinit, and unloading the code under them
+     * crashes the program on its way out (seen on the device). The process is ending anyway. */
+    g_handle = NULL;
     p_init = NULL; p_deinit = NULL; p_disp = NULL;
     g_active = 0;
 }

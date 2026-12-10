@@ -5,8 +5,9 @@ no GPU (32-bit MIPS32r2, TreeFrogUI): a **software 2D renderer** and an **`sf350
 through the device's own drivers, plus the pre-game settings screen). Games are separate repositories: each one holds
 its own launcher scripts, notices, art and any game-specific engine changes, and pulls this repository in.
 
-Used by: [pocket-tactics-port](https://github.com/Kryptikone316/pocket-tactics-port) (a copy of this code for Godot 3.3.4,
-pinned by PR #37 there; it will move to this repository later), Diver Down (3.5.3, in progress).
+Used by: [pocket-tactics-port](https://github.com/Kryptikone316/pocket-tactics-port) (an older copy of this code for Godot 3.3.4,
+pinned by its own port submission; it will move to this repository later) and
+[diver-down-port](https://github.com/Kryptikone316/diver-down-port) (Godot 3.5.3, pulls this repository in as `spine/`).
 
 **This repository holds no game files.** The engine runs a game's own `.pck`, which each player supplies.
 
@@ -15,7 +16,12 @@ pinned by PR #37 there; it will move to this repository later), Diver Down (3.5.
   (multimesh), clip rects, nearest sampling, the GLES2 pixel-snapping rule, RGB565 output. No 3D, lights, shaders, filtering.
 - `overlay/platform/sf3500/`: OS class, mixer-to-device audio, pad, settings screen (`launcher_menu.cpp`), `glue/` for the
   device display/sound/pad drivers (derived from TreeFrogUI's SF3000 patches).
+- `overlay/platform/sf3500/node_overrides.cpp`: optional `nodes.ini` / `medium.ini` / `light.ini` next to the program: property
+  changes, instance limits (`max_alive`), `keep` (preload a resource) and `add_script` for named nodes and scenes of a game
+  that cannot be edited (the game's file is never changed). `profiler.cpp`: the `debug` file's sampling profiler.
 - `patches/stock-godot-edits.patch`: three tiny edits to stock files (applies to both versions).
+- `patches/speed-edits-<version>.patch`: less work for the CPU (sound mixing, canvas layers, timing log). `speed-edits-physics-3.5.3.patch`:
+  an early return when a script sets a collision layer or mask to the value it already has, plus step timers for the log.
 - `setup.sh <3.3.4|3.5.3> [tarball]`: unpacks stock Godot into `godot/`, applies the patch and the overlay, then a game's
   own `EXTRA_OVERLAY` directory and `EXTRA_PATCHES/*.patch` if given (the place for game-specific engine changes).
 - `build.sh sf3500|host`: handheld build (needs `SF3500_TC`, the Codescape MIPS toolchain) or a native PC build for tests (`PYTHON` = python3 with SCons).

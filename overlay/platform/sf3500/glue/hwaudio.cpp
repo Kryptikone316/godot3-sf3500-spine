@@ -203,7 +203,7 @@ void hwaudio_deinit(void) {
     thread_running = 0;
     pthread_join(audio_thread, NULL);
     if (p_deinit) p_deinit();
-    if (g_handle) { dlclose(g_handle); g_handle = NULL; }
+    g_handle = NULL; /* no dlclose: see hwdisp_deinit */
     p_init = NULL; p_play = NULL; p_deinit = NULL;
     g_active = 0;
 }

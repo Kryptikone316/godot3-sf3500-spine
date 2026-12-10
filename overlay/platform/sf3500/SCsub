@@ -6,6 +6,8 @@ common_sf3500 = [
     "os_sf3500.cpp",
     "audio_driver_sf3500.cpp",
     "launcher_menu.cpp",
+    "profiler.cpp",
+    "node_overrides.cpp",
     "glue/hwdisp.cpp",
     "glue/hwaudio.cpp",
     "glue/joykey.cpp",

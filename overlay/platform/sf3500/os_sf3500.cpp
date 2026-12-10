@@ -1,11 +1,21 @@
 #include "os_sf3500.h"
 
+#include "node_overrides.h"
+#include "profiler.h"
+
 #include "core/os/dir_access.h"
+#include "core/os/keyboard.h"
 #include "core/print_string.h"
 #include "core/project_settings.h"
+#include "core/version.h"
 #include "drivers/sw/rasterizer_sw.h"
 #include "main/main.h"
 #include "servers/visual/visual_server_raster.h"
+
+#include "core/os/os.h"
+#include "core/io/resource_loader.h"
+#include "scene/main/scene_tree.h"
+#include "scene/main/viewport.h"
 
 #include "glue/hwaudio.hpp"
 #include "glue/hwdisp.hpp"
@@ -17,6 +27,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern bool pt_timing; // main.cpp: time the three parts of a physics step
 
 // ---------------------------------------------------------------------------
 // pad: SF3500 button -> Godot joypad button index (the game's own InputMap uses
@@ -40,6 +52,61 @@ static const struct {
 	{ JK_LEFT, 14 },
 	{ JK_RIGHT, 15 },
 };
+
+// ---------------------------------------------------------------------------
+// keymap.ini (next to the binary, optional): buttons that act as keyboard keys, for games that only map keys.
+//   a=Z              the button sends this key (Godot key names: Z, Enter, Home, Space ...) instead of its joypad button
+//   l1+r1=M          held together the buttons send the key (the single buttons keep their own meaning)
+// A button that is not listed stays a joypad button. Without the file nothing changes.
+struct KeyBind {
+	unsigned int mask; // JK_* bits that must all be held
+	uint32_t scancode;
+};
+static KeyBind k_keys[32];
+static int k_key_count = 0;
+static unsigned int k_keyed_buttons = 0; // single buttons that send a key instead of a joypad button
+
+static void _load_keymap() {
+	static const struct {
+		const char *name;
+		int jk;
+	} names[] = { { "a", JK_A }, { "b", JK_B }, { "x", JK_X }, { "y", JK_Y }, { "l1", JK_L1 }, { "r1", JK_R1 }, { "l2", JK_L2 }, { "r2", JK_R2 },
+		{ "start", JK_START }, { "select", JK_SELECT }, { "up", JK_UP }, { "down", JK_DOWN }, { "left", JK_LEFT }, { "right", JK_RIGHT } };
+	FILE *f = fopen("keymap.ini", "r");
+	if (!f) return;
+	char line[128];
+	while (fgets(line, sizeof(line), f) && k_key_count < (int)(sizeof(k_keys) / sizeof(k_keys[0]))) {
+		String l = String(line).strip_edges();
+		if (l.empty() || l.begins_with("#")) continue;
+		int eq = l.find("=");
+		if (eq <= 0) continue;
+		Vector<String> buttons = l.substr(0, eq).strip_edges().to_lower().split("+");
+		String key = l.substr(eq + 1, l.length() - eq - 1).strip_edges();
+		unsigned int mask = 0;
+		bool ok = true;
+		for (int i = 0; i < buttons.size(); i++) {
+			bool found = false;
+			for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+				if (buttons[i].strip_edges() == names[n].name) {
+					mask |= 1u << names[n].jk;
+					found = true;
+				}
+			}
+			ok = ok && found;
+		}
+		int code = find_keycode(key);
+		if (!ok || !mask || code == 0) {
+			fprintf(stderr, "pt: keymap.ini: line ignored: %s\n", l.utf8().get_data());
+			continue;
+		}
+		k_keys[k_key_count].mask = mask;
+		k_keys[k_key_count].scancode = code;
+		k_key_count++;
+		if (buttons.size() == 1) k_keyed_buttons |= mask;
+	}
+	fclose(f);
+	fprintf(stderr, "pt: keymap.ini: %d key bindings\n", k_key_count);
+}
 
 
 // ---------------------------------------------------------------------------
@@ -284,6 +351,7 @@ Error OS_SF3500::initialize(const VideoMode &p_desired, int p_video_driver, int 
 		print_line("SF3500: device display driver not available (screenshots only)");
 	}
 	joykey_init();
+	_load_keymap();
 	_log_stage("sound driver");
 	// PT_NOAUDIO: the engine's own silent dummy driver (the last one in the list) instead of the device sound driver
 	AudioDriverManager::initialize(has_environment("PT_NOAUDIO") ? AudioDriverManager::get_driver_count() - 1 : p_audio_driver);
@@ -292,6 +360,7 @@ Error OS_SF3500::initialize(const VideoMode &p_desired, int p_video_driver, int 
 	_start_memlog();
 
 	perf_enabled = has_environment("PT_MEMLOG") || has_environment("PT_PERF");
+	pt_timing = perf_enabled; // the physics step is timed in three parts
 	capture_enabled = has_environment("PT_CAPTURE");
 	int fps = 60;
 	if (has_environment("PT_FPS")) {
@@ -463,21 +532,38 @@ void OS_SF3500::_poll_pad() {
 		force_quit = true; // Select + Start leaves, like every other port
 		return;
 	}
+	_apply_pad(now);
+}
+
+void OS_SF3500::_apply_pad(unsigned int now) {
+
 	if (capture_enabled) {
 		bool combo = (now & (1u << JK_L1)) && (now & (1u << JK_R1));
 		if (combo && !capture_prev_combo) _capture_begin();
 		capture_prev_combo = combo;
 	}
 	unsigned int changed = now ^ pad_prev;
-	if (changed) {
-		for (unsigned i = 0; i < sizeof(k_pad_map) / sizeof(k_pad_map[0]); i++) {
-			unsigned bit = 1u << k_pad_map[i].jk;
-			if (changed & bit) {
-				input->joy_button(0, k_pad_map[i].joy, (now & bit) != 0);
-			}
+	if (!changed) return;
+	for (unsigned i = 0; i < sizeof(k_pad_map) / sizeof(k_pad_map[0]); i++) {
+		unsigned bit = 1u << k_pad_map[i].jk;
+		if ((changed & bit) && !(k_keyed_buttons & bit)) {
+			input->joy_button(0, k_pad_map[i].joy, (now & bit) != 0);
 		}
-		pad_prev = now;
 	}
+	for (int i = 0; i < k_key_count; i++) {
+		bool was = (pad_prev & k_keys[i].mask) == k_keys[i].mask;
+		bool is = (now & k_keys[i].mask) == k_keys[i].mask;
+		if (was == is) continue;
+		Ref<InputEventKey> ev;
+		ev.instance();
+		ev->set_scancode(k_keys[i].scancode);
+#if VERSION_MAJOR == 3 && VERSION_MINOR >= 4
+		ev->set_physical_scancode(k_keys[i].scancode);
+#endif
+		ev->set_pressed(is);
+		input->parse_input_event(ev);
+	}
+	pad_prev = now;
 }
 
 // PT_PAD="ms:mask,frame:mask,..." (mask = bits of JK_*), for runs without a device
@@ -497,30 +583,25 @@ void OS_SF3500::_scripted_pad() {
 		}
 	}
 	last_script_ms = get_ticks_msec();
-	if (capture_enabled) {
-		bool combo = (now & (1u << JK_L1)) && (now & (1u << JK_R1));
-		if (combo && !capture_prev_combo) _capture_begin();
-		capture_prev_combo = combo;
+	if ((now & (1u << JK_SELECT)) && (now & (1u << JK_START))) {
+		force_quit = true;
+		return;
 	}
-	unsigned int changed = now ^ pad_prev;
-	if (changed) {
-		for (unsigned i = 0; i < sizeof(k_pad_map) / sizeof(k_pad_map[0]); i++) {
-			unsigned bit = 1u << k_pad_map[i].jk;
-			if (changed & bit) {
-				input->joy_button(0, k_pad_map[i].joy, (now & bit) != 0);
-			}
-		}
-		pad_prev = now;
-	}
+	_apply_pad(now);
 }
 
 
+// PT_TESTSCENE=res://x.tscn: change to this scene after PT_TESTSCENE_AFTER ms (default 2000), to reach a stage directly.
+static void _apply_scene_hook() {
+	SceneTree *st = Object::cast_to<SceneTree>(OS::get_singleton()->get_main_loop());
+	if (!st) return;
+	String path = OS::get_singleton()->get_environment("PT_TESTSCENE");
+	Error err = st->change_scene(path);
+	fprintf(stderr, "pt: scene hook: %s (err %d)\n", path.utf8().get_data(), (int)err);
+}
+
 // Developer hook (host / QEMU tests only): PT_TESTLEVEL=N jumps to level N of the game, PT_TESTTEAM=cyan,ogre adds
 // party members, so placement and combat can be reached without playing through the story.
-#include "core/os/os.h"
-#include "core/io/resource_loader.h"
-#include "scene/main/scene_tree.h"
-#include "scene/main/viewport.h"
 
 static void _apply_test_hook() {
 	SceneTree *st = Object::cast_to<SceneTree>(OS::get_singleton()->get_main_loop());
@@ -574,6 +655,11 @@ static bool _apply_gui_hook() {
 	return true;
 }
 
+// running totals kept by main.cpp (patches/speed-edits.patch)
+extern uint64_t pt_time_physics, pt_time_idle, pt_time_draw;
+extern uint32_t pt_physics_steps_done;
+extern uint64_t pt_time_p_scene, pt_time_p_step, pt_time_p_msgs;
+
 void OS_SF3500::run() {
 
 	force_quit = false;
@@ -581,9 +667,12 @@ void OS_SF3500::run() {
 	if (!main_loop)
 		return;
 
+	pt_node_overrides_start(Object::cast_to<SceneTree>(main_loop));
 	main_loop->init();
+	pt_mark("first scene ready");
 
 	driver_sf3500.start();
+	bool startup_reported = false;
 
 	uint64_t perf_t0 = get_ticks_usec();
 	uint64_t it_sum = 0, it_max = 0, pres_sum = 0, pres_max = 0;
@@ -592,9 +681,22 @@ void OS_SF3500::run() {
 	g_presents = 0;
 	g_present_max_us = 0;
 
+	uint64_t sp_physics = pt_time_physics, sp_idle = pt_time_idle, sp_draw = pt_time_draw;
+	uint32_t sp_steps = pt_physics_steps_done;
+	uint64_t sp_p_scene = pt_time_p_scene, sp_p_step = pt_time_p_step, sp_p_msgs = pt_time_p_msgs;
+	uint64_t worst = 0, worst_physics = 0, worst_idle = 0, worst_draw = 0;
+
 	while (!force_quit) {
 
 		_poll_pad();
+#if VERSION_MAJOR == 3 && VERSION_MINOR >= 5
+		input->flush_buffered_events(); // 3.5 queues input events until the platform releases them
+#endif
+
+		if (!scene_hook_done && has_environment("PT_TESTSCENE") && get_ticks_msec() > (uint64_t)(has_environment("PT_TESTSCENE_AFTER") ? get_environment("PT_TESTSCENE_AFTER").to_int() : 2000)) {
+			scene_hook_done = true;
+			_apply_scene_hook();
+		}
 
 		if (!test_hook_done && get_ticks_msec() > 1200 && (has_environment("PT_TESTLEVEL") || has_environment("PT_TESTTEAM"))) {
 			test_hook_done = true;
@@ -605,15 +707,27 @@ void OS_SF3500::run() {
 			if (_apply_gui_hook()) gui_hook_done = true;
 		}
 
+		uint64_t before_physics = pt_time_physics, before_idle = pt_time_idle, before_draw = pt_time_draw;
 		uint64_t a = get_ticks_usec();
 		if (Main::iteration())
 			break;
 		uint64_t d = get_ticks_usec() - a;
+		if (d > worst) {
+			worst = d;
+			worst_physics = pt_time_physics - before_physics;
+			worst_idle = pt_time_idle - before_idle;
+			worst_draw = pt_time_draw - before_draw;
+		}
 		it_sum += d;
 		if (d > it_max) it_max = d;
 		its++;
 
 		frame_count++;
+		if (!startup_reported && frame_count >= 3) {
+			startup_reported = true;
+			pt_mark("third frame done");
+			pt_profile_report("start-up");
+		}
 
 		uint64_t now = get_ticks_usec();
 		if (perf_enabled && now - perf_t0 >= 1000000) {
@@ -624,6 +738,29 @@ void OS_SF3500::run() {
 					its, (unsigned long long)(its ? it_sum / its : 0), (unsigned long long)it_max, g_presents,
 					(unsigned long long)(rn ? r_us / rn : 0), (unsigned long long)(bn ? b_us / bn : 0),
 					(unsigned long long)(g_presents ? g_present_us / g_presents : 0), (unsigned long long)g_present_max_us);
+			// where the time of a frame goes; "scripts" is the per-frame part of the game logic
+			if (its) {
+				fprintf(stderr, "pt: split us/frame: physics %llu (%.1f steps) scripts %llu draw %llu | longest %llu ms: physics %llu scripts %llu draw %llu\n",
+						(unsigned long long)((pt_time_physics - sp_physics) / its), (double)(pt_physics_steps_done - sp_steps) / its,
+						(unsigned long long)((pt_time_idle - sp_idle - (pt_time_draw - sp_draw)) / its), (unsigned long long)((pt_time_draw - sp_draw) / its),
+						(unsigned long long)(worst / 1000), (unsigned long long)(worst_physics / 1000),
+						(unsigned long long)((worst_idle - worst_draw) / 1000), (unsigned long long)(worst_draw / 1000));
+			}
+			if (its && pt_physics_steps_done > sp_steps) {
+				// per step, not per frame: scene = the scripts' _physics_process, signals and timers; step = the physics server; queued = deferred calls
+				uint64_t n = pt_physics_steps_done - sp_steps;
+				fprintf(stderr, "pt: physics us/step (%llu steps): scene %llu step %llu queued %llu\n", (unsigned long long)n,
+						(unsigned long long)((pt_time_p_scene - sp_p_scene) / n), (unsigned long long)((pt_time_p_step - sp_p_step) / n),
+						(unsigned long long)((pt_time_p_msgs - sp_p_msgs) / n));
+			}
+			sp_p_scene = pt_time_p_scene;
+			sp_p_step = pt_time_p_step;
+			sp_p_msgs = pt_time_p_msgs;
+			sp_physics = pt_time_physics;
+			sp_idle = pt_time_idle;
+			sp_draw = pt_time_draw;
+			sp_steps = pt_physics_steps_done;
+			worst = 0;
 			if (hwaudio_active()) {
 				uint32_t ch, un, dr, fi;
 				uint64_t av, mx;
@@ -638,6 +775,8 @@ void OS_SF3500::run() {
 		}
 	};
 
+	pt_profile_report("play");
+	pt_node_overrides_finish();
 	main_loop->finish();
 }
 
@@ -687,6 +826,7 @@ OS_SF3500::OS_SF3500() {
 	last_script_ms = 0;
 	perf_enabled = false;
 	test_hook_done = false;
+	scene_hook_done = false;
 	capture_enabled = false;
 	capture_prev_combo = false;
 	capture_left = capture_taken = capture_max = 0;

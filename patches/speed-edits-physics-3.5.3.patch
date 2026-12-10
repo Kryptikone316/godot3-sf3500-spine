@@ -1,0 +1,79 @@
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -2189,6 +2189,10 @@
+ // sf3500: running totals read by the platform's performance log
+ uint64_t pt_time_physics = 0, pt_time_idle = 0, pt_time_draw = 0;
+ uint32_t pt_physics_steps_done = 0;
++// sf3500: where a physics step goes (only counted when the platform asks for timing): scene (scripts, signals), physics server step, queued calls
++bool pt_timing = false;
++uint64_t pt_time_p_scene = 0, pt_time_p_step = 0, pt_time_p_msgs = 0;
++extern volatile int pt_phase; // sf3500: what the main thread is doing, for the profiler (1 queries, 2 sync, 3 scene, 4 server step, 5 queued calls, 0 other)
+ static uint64_t physics_process_max = 0;
+ static uint64_t idle_process_max = 0;
+ 
+@@ -2262,28 +2266,43 @@
+ 
+ 		uint64_t physics_begin = OS::get_singleton()->get_ticks_usec();
+ 
++		pt_phase = 1;
+ 		PhysicsServer::get_singleton()->flush_queries();
+ 
+ 		Physics2DServer::get_singleton()->sync();
+ 		Physics2DServer::get_singleton()->flush_queries();
++		pt_phase = 3;
+ 
+ 		if (OS::get_singleton()->get_main_loop()->iteration(frame_slice * time_scale)) {
+ 			exit = true;
+ 			Engine::get_singleton()->_in_physics = false;
+ 			break;
+ 		}
++		uint64_t pt_t1 = pt_timing ? OS::get_singleton()->get_ticks_usec() : 0;
+ 
++		pt_phase = 5;
+ 		NavigationServer::get_singleton_mut()->process(frame_slice * time_scale);
+ 		message_queue->flush();
++		pt_phase = 4;
++		uint64_t pt_t2 = pt_timing ? OS::get_singleton()->get_ticks_usec() : 0;
+ 
+ 		PhysicsServer::get_singleton()->step(frame_slice * time_scale);
+ 
+ 		Physics2DServer::get_singleton()->end_sync();
+ 		Physics2DServer::get_singleton()->step(frame_slice * time_scale);
++		uint64_t pt_t3 = pt_timing ? OS::get_singleton()->get_ticks_usec() : 0;
+ 
++		pt_phase = 5;
+ 		message_queue->flush();
+ 
+ 		OS::get_singleton()->get_main_loop()->iteration_end();
++		pt_phase = 0;
++		if (pt_timing) {
++			uint64_t pt_t4 = OS::get_singleton()->get_ticks_usec();
++			pt_time_p_scene += pt_t1 - physics_begin;
++			pt_time_p_msgs += (pt_t2 - pt_t1) + (pt_t4 - pt_t3);
++			pt_time_p_step += pt_t3 - pt_t2;
++		}
+ 
+ 		physics_process_ticks = MAX(physics_process_ticks, OS::get_singleton()->get_ticks_usec() - physics_begin); // keep the largest one for reference
+ 		physics_process_max = MAX(OS::get_singleton()->get_ticks_usec() - physics_begin, physics_process_max);
+--- a/servers/physics_2d/collision_object_2d_sw.h
++++ b/servers/physics_2d/collision_object_2d_sw.h
+@@ -166,6 +166,9 @@
+ 	}
+ 
+ 	void set_collision_mask(uint32_t p_mask) {
++		if (collision_mask == p_mask) {
++			return; // sf3500: same value, so nothing to re-check (scripts set the same bits on every step)
++		}
+ 		collision_mask = p_mask;
+ 		_recheck_shapes();
+ 		_shapes_changed();
+@@ -173,6 +176,9 @@
+ 	_FORCE_INLINE_ uint32_t get_collision_mask() const { return collision_mask; }
+ 
+ 	void set_collision_layer(uint32_t p_layer) {
++		if (collision_layer == p_layer) {
++			return; // sf3500: as above
++		}
+ 		collision_layer = p_layer;
+ 		_recheck_shapes();
+ 		_shapes_changed();
