@@ -3,11 +3,11 @@
 Stock Godot 3.x (3.3.4 and 3.5.3 are supported) plus two additions that let it run games on the SF3500, a handheld with
 no GPU (32-bit MIPS32r2, TreeFrogUI): a **software 2D renderer** and an **`sf3500` platform** (display, sound and pad
 through the device's own drivers, plus the pre-game settings screen). Games are separate repositories: each one holds
-its own launcher scripts, notices, art and any game-specific engine changes, and pulls this repository in.
+its own launcher scripts, notices, art and any game-specific engine changes, and carries a copy of this code.
 
 Used by: [pocket-tactics-port](https://github.com/Kryptikone316/pocket-tactics-port) (an older copy of this code for Godot 3.3.4,
 pinned by its own port submission; it will move to this repository later) and
-[diver-down-port](https://github.com/Kryptikone316/diver-down-port) (Godot 3.5.3, pulls this repository in as `spine/`).
+[diver-down-port](https://github.com/Kryptikone316/diver-down-port) (Godot 3.5.3, holds a copy of this code as `spine/`).
 
 **This repository holds no game files.** The engine runs a game's own `.pck`, which each player supplies.
 
