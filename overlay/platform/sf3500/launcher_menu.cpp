@@ -21,6 +21,10 @@ struct Settings {
 
 enum { FX_FULL, FX_MEDIUM, FX_LIGHT, FX_COUNT };
 
+static int fx_from_name(const char *val) {
+	return !strcmp(val, "light") ? FX_LIGHT : !strcmp(val, "medium") ? FX_MEDIUM : FX_FULL;
+}
+
 /* game.ini: what the screen shows and how this game wants its frame.
  *   title=DIVER DOWN            shown at the top
  *   frame=384x216               frame handed to the display driver (default 640x480, the game at an exact zoom)
@@ -28,6 +32,7 @@ enum { FX_FULL, FX_MEDIUM, FX_LIGHT, FX_COUNT };
  *   help=A: jump   B: dive      a line of help on the screen (up to 3 of them)
  *   light_help=...              explains "Effects: Light" (the option appears when light.ini exists)
  *   medium_help=...             explains "Effects: Medium" (the option appears when medium.ini exists)
+ *   default_effects=medium      the level a new install starts on (full, medium or light; default full; used only if that level's file exists)
  *   color_bg / color_panel / color_text / color_dim / color_hi = RRGGBB */
 struct Game {
 	char title[40];
@@ -39,6 +44,7 @@ struct Game {
 	char medium_help[48];
 	int has_light;
 	int has_medium;
+	int default_fx; // FX_*, what settings.ini starts as
 };
 
 static unsigned short rgb565(unsigned int c) {
@@ -72,6 +78,7 @@ static void load_game(Game &g) {
 		else if (!strcmp(key, "fast_frame")) snprintf(g.fast_frame, sizeof(g.fast_frame), "%s", val);
 		else if (!strcmp(key, "help") && g.helps < 3) snprintf(g.help[g.helps++], sizeof(g.help[0]), "%s", val);
 		else if (!strcmp(key, "light_help")) snprintf(g.light_help, sizeof(g.light_help), "%s", val);
+		else if (!strcmp(key, "default_effects")) g.default_fx = fx_from_name(val);
 		else if (!strcmp(key, "medium_help")) snprintf(g.medium_help, sizeof(g.medium_help), "%s", val);
 		else if (!strcmp(key, "color_bg")) COL_BG = rgb565(c);
 		else if (!strcmp(key, "color_panel")) COL_PANEL = rgb565(c);
@@ -82,11 +89,13 @@ static void load_game(Game &g) {
 	fclose(f);
 }
 
-static void load_settings(Settings &s) {
+static bool fx_offered(const Game &g, int fx);
+
+static void load_settings(Settings &s, const Game &g) {
 	s.display_fast = 1;
 	s.sound_on = 1;
 	s.show_menu = 1;
-	s.effects = FX_FULL;
+	s.effects = fx_offered(g, g.default_fx) ? g.default_fx : FX_FULL;
 	FILE *f = fopen(SETTINGS_FILE, "r");
 	if (!f) return;
 	char line[160];
@@ -96,7 +105,7 @@ static void load_settings(Settings &s) {
 		if (sscanf(line, " %47[^= \t] = %47s", key, val) != 2) continue;
 		if (!strcmp(key, "display")) s.display_fast = strcmp(val, "sharp") != 0;
 		else if (!strcmp(key, "sound")) s.sound_on = strcmp(val, "off") != 0 && strcmp(val, "no") != 0;
-		else if (!strcmp(key, "effects")) s.effects = !strcmp(val, "light") ? FX_LIGHT : !strcmp(val, "medium") ? FX_MEDIUM : FX_FULL;
+		else if (!strcmp(key, "effects")) s.effects = fx_from_name(val);
 		else if (!strcmp(key, "show_menu")) s.show_menu = strcmp(val, "no") != 0 && strcmp(val, "off") != 0 && strcmp(val, "0") != 0;
 	}
 	fclose(f);
@@ -230,7 +239,7 @@ int pt_launcher_menu(const char *p_pck) {
 	Game g;
 	load_game(g);
 	Settings s;
-	load_settings(s);
+	load_settings(s, g);
 
 	const char *slash = strrchr(p_pck, '/');
 	const char *pck_name = slash ? slash + 1 : p_pck;
