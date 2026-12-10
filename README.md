@@ -7,7 +7,8 @@ its own launcher scripts, notices, art and any game-specific engine changes, and
 
 Used by: [pocket-tactics-port](https://github.com/Kryptikone316/pocket-tactics-port) (an older copy of this code for Godot 3.3.4,
 pinned by its own port submission; it will move to this repository later) and
-[diver-down-port](https://github.com/Kryptikone316/diver-down-port) (Godot 3.5.3, pulls this repository in as `spine/`).
+[diver-down-port](https://github.com/Kryptikone316/diver-down-port) (Godot 3.5.3, pulls this repository in as `spine/`) and
+[dome-romantik-port](https://github.com/Kryptikone316/dome-romantik-port) (Godot 3.5.3, a 1920x1080 game shown in a 640x360 frame).
 
 **This repository holds no game files.** The engine runs a game's own `.pck`, which each player supplies.
 
@@ -18,7 +19,13 @@ pinned by its own port submission; it will move to this repository later) and
   device display/sound/pad drivers (derived from TreeFrogUI's SF3000 patches).
 - `overlay/platform/sf3500/node_overrides.cpp`: optional `nodes.ini` / `medium.ini` / `light.ini` next to the program: property
   changes, instance limits (`max_alive`), `keep` (preload a resource) and `add_script` for named nodes and scenes of a game
-  that cannot be edited (the game's file is never changed). `profiler.cpp`: the `debug` file's sampling profiler.
+  that cannot be edited (the game's file is never changed). Besides node properties it can set properties of a resource file
+  (`res://gui/font.tres : size = 42`) and of children inside a scene (`res://a.tscn::Child/Path : margin_top = -64`).
+  `profiler.cpp`: the `debug` file's sampling profiler.
+- `keymap.ini` (a game's button-to-key map) also takes a **virtual mouse** for games that need a pointer: `mouse_hold=l1,r1`
+  (while held, the D-pad moves an arrow drawn into the frame), `mouse_left=a`, `mouse_right=b`, `mouse_speed=`. Buttons that map
+  to the same key press it once (merged by key, never a second press). A game whose base size is 16:9 is fitted into the frame
+  (`frame=640x360` in `game.ini`).
 - `patches/stock-godot-edits.patch`: three tiny edits to stock files (applies to both versions).
 - `patches/speed-edits-<version>.patch`: less work for the CPU (sound mixing, canvas layers, timing log). `speed-edits-physics-3.5.3.patch`:
   an early return when a script sets a collision layer or mask to the value it already has, plus step timers for the log.

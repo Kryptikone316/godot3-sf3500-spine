@@ -6,6 +6,7 @@
 
 static uint64_t g_mix_us = 0, g_mix_max = 0;
 static uint32_t g_chunks = 0;
+uint32_t pt_audio_peak = 0; // loudest sample sent to the device since the log last read it (0 = the game is silent)
 
 #define SF_CHUNK HWAUDIO_CHUNK /* 480 frames = 10 ms at 48 kHz, fixed by the device driver */
 #define SF_TARGET_FILL (SF_CHUNK * 6) /* keep about 60 ms queued ahead of the driver */
@@ -70,6 +71,8 @@ void AudioDriverSF3500::thread_func(void *p_udata) {
 				if (v > 32767) v = 32767;
 				if (v < -32768) v = -32768;
 				ad->samples_out[i] = (int16_t)v;
+				uint32_t a = v < 0 ? -v : v;
+				if (a > pt_audio_peak) pt_audio_peak = a;
 			}
 			hwaudio_write(ad->samples_out, ad->chunk_frames);
 		}

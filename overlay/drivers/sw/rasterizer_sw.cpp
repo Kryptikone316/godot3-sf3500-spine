@@ -19,6 +19,82 @@
 #define PX_A(p) ((p) >> 24)
 #define PX_MAKE(r, g, b, a) ((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16) | ((uint32_t)(a) << 24))
 
+/* The memory of the SF3500 answers in about 300 ns and the processor has a 32 KB first-level cache and no second level (measured by
+ * the FroggyVC port), so data that is not asked for early is waited for. A read prefetch (pref 0) works; a store prefetch does
+ * not; "pref 30" (prepare for store) takes a 32-byte line without reading it, which makes whole-line writes about four times faster
+ * but is only allowed for a line that is then written completely. */
+#define SW_PFR(p) __builtin_prefetch((p), 0, 3)
+#if defined(__mips__)
+#define SW_PREP(p) __asm__ volatile("pref 30, 0(%0)" ::"r"(p) : "memory")
+#else
+/* host test: PT_SIMPREP=1 wipes the line the way the device may (its content is undefined after pref 30), so a line that is
+ * not written completely shows up as black pixels */
+static _FORCE_INLINE_ void _sim_prep(const void *p) {
+	static const bool on = getenv("PT_SIMPREP") != NULL;
+	if (on) memset((void *)((uintptr_t)p & ~(uintptr_t)31), 0, 32);
+}
+#define SW_PREP(p) _sim_prep(p)
+#endif
+
+/* n pixels of one colour; whole aligned lines inside the span are prepared for store */
+static _FORCE_INLINE_ void _row_fill(uint32_t *p, uint32_t *end, uint32_t px) {
+	while (p < end && ((uintptr_t)p & 31)) *p++ = px;
+	for (; p + 8 <= end; p += 8) {
+		if (p + 40 <= end) SW_PREP(p + 32);
+		p[0] = px;
+		p[1] = px;
+		p[2] = px;
+		p[3] = px;
+		p[4] = px;
+		p[5] = px;
+		p[6] = px;
+		p[7] = px;
+	}
+	while (p < end) *p++ = px;
+}
+
+/* n pixels copied (every pixel of the destination is overwritten) */
+static _FORCE_INLINE_ void _row_copy(uint32_t *d, const uint32_t *s, int n) {
+	uint32_t *end = d + n;
+	while (d < end && ((uintptr_t)d & 31)) *d++ = *s++;
+	for (; d + 8 <= end; d += 8, s += 8) {
+		if (d + 40 <= end) SW_PREP(d + 32);
+		SW_PFR(s + 24);
+		uint32_t a0 = s[0], a1 = s[1], a2 = s[2], a3 = s[3], a4 = s[4], a5 = s[5], a6 = s[6], a7 = s[7];
+		d[0] = a0;
+		d[1] = a1;
+		d[2] = a2;
+		d[3] = a3;
+		d[4] = a4;
+		d[5] = a5;
+		d[6] = a6;
+		d[7] = a7;
+	}
+	while (d < end) *d++ = *s++;
+}
+
+/* n pixels taken from a texture row through a column table (every pixel of the destination is overwritten) */
+static _FORCE_INLINE_ void _row_gather(uint32_t *d, const uint32_t *srow, const int *xs, int n) {
+	uint32_t *end = d + n;
+	while (d < end && ((uintptr_t)d & 31)) *d++ = srow[*xs++];
+	for (; d + 8 <= end; d += 8, xs += 8) {
+		if (d + 40 <= end) {
+			SW_PREP(d + 32);
+			SW_PFR(srow + xs[24]);
+		}
+		uint32_t a0 = srow[xs[0]], a1 = srow[xs[1]], a2 = srow[xs[2]], a3 = srow[xs[3]], a4 = srow[xs[4]], a5 = srow[xs[5]], a6 = srow[xs[6]], a7 = srow[xs[7]];
+		d[0] = a0;
+		d[1] = a1;
+		d[2] = a2;
+		d[3] = a3;
+		d[4] = a4;
+		d[5] = a5;
+		d[6] = a6;
+		d[7] = a7;
+	}
+	while (d < end) *d++ = srow[*xs++];
+}
+
 /* ------------------------------------------------------------------ */
 /* textures and render targets                                          */
 /* ------------------------------------------------------------------ */
@@ -30,6 +106,8 @@ struct SWTexture : public RID_Data {
 	Ref<Image> image; // as given (may be any format)
 	String path;
 	uint32_t *px; // RGBA8 copy, built on first use
+	bool opaque; // every pixel of px has alpha 255 (known once px is built)
+	uint8_t *row_kind; // per texel row of px: 2 = every pixel alpha 255, 0 = every pixel alpha 0, 1 = mixed
 	bool dirty;
 	SWRenderTarget *rt; // set when this texture is the colour of a render target
 	uint32_t stamp; // new value every time the contents change (what is drawn with it must then be redrawn)
@@ -40,11 +118,14 @@ struct SWTexture : public RID_Data {
 		flags = 0;
 		format = Image::FORMAT_RGBA8;
 		px = NULL;
+		opaque = false;
+		row_kind = NULL;
 		dirty = true;
 		rt = NULL;
 	}
 	~SWTexture() {
 		if (px) memfree(px);
+		if (row_kind) memfree(row_kind);
 	}
 };
 
@@ -73,10 +154,38 @@ static uint32_t g_tex_stamp = 0;
 static uint64_t g_perf_tex_us = 0;
 static uint32_t g_perf_tex_n = 0;
 
+static void _tex_scan_opaque(SWTexture *t, size_t n) {
+	if (t->row_kind) {
+		memfree(t->row_kind);
+		t->row_kind = NULL;
+	}
+	t->opaque = false;
+	if (t->width <= 0 || t->height <= 0) return;
+	t->row_kind = (uint8_t *)memalloc(t->height);
+	bool all = true;
+	for (int y = 0; y < t->height; y++) {
+		const uint32_t *p = t->px + (size_t)y * t->width;
+		uint32_t a_and = 0xff000000u, a_or = 0;
+		for (int x = 0; x < t->width; x++) {
+			a_and &= p[x];
+			a_or |= p[x];
+		}
+		uint8_t k = (a_and >> 24) == 255 ? 2 : ((a_or >> 24) == 0 ? 0 : 1);
+		t->row_kind[y] = k;
+		if (k != 2) all = false;
+	}
+	t->opaque = all;
+}
+
 static void _tex_update(SWTexture *t) {
 	if (!t->dirty) return;
 	uint64_t _t0 = OS::get_singleton()->get_ticks_usec();
 	t->dirty = false;
+	t->opaque = false;
+	if (t->row_kind) {
+		memfree(t->row_kind);
+		t->row_kind = NULL;
+	}
 	if (t->px) {
 		memfree(t->px);
 		t->px = NULL;
@@ -117,6 +226,7 @@ static void _tex_update(SWTexture *t) {
 		} else {
 			memset(t->px, 0, n * 4);
 		}
+		_tex_scan_opaque(t, n);
 		g_perf_tex_us += OS::get_singleton()->get_ticks_usec() - _t0;
 		g_perf_tex_n++;
 		return;
@@ -135,6 +245,7 @@ static void _tex_update(SWTexture *t) {
 	} else {
 		memset(t->px, 0, n * 4);
 	}
+	_tex_scan_opaque(t, n);
 	g_perf_tex_us += OS::get_singleton()->get_ticks_usec() - _t0;
 	g_perf_tex_n++;
 }
@@ -649,9 +760,10 @@ struct SWPerf {
 	uint64_t rect_px, tri_px, rect_n, tri_n;
 	uint64_t tex_us, rect_us, tri_us, item_us;
 	uint32_t tex_n, rejected, items, items_culled;
+	uint64_t px_solid, px_copy, px_gen, px_gen_k3, px_fast;
 };
 static bool g_perf_on = false;
-static SWPerf g_perf = { 0, 0, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static SWPerf g_perf = { 0, 0, 0, 0, { 0 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 struct RasterizerCanvasSW::State {
 	SWRenderTarget *rt; // current target (NULL: nothing to draw to)
@@ -1072,6 +1184,7 @@ struct Draw {
 		g_perf.rect_n++;
 
 		if (!tpx) {
+			g_perf.px_solid += (uint64_t)nx * ny;
 			uint32_t px = PX_MAKE(mr, mg, mb, 255);
 			for (int y = cy0; y < cy1; y++) {
 				uint32_t *row = pix + (size_t)y * w;
@@ -1097,6 +1210,11 @@ struct Draw {
 				int tx1 = tx0 + dx * (nx - 1), ty1 = ty0 + dy * (ny - 1);
 				if (MIN(tx0, tx1) >= 0 && MAX(tx0, tx1) < tw && MIN(ty0, ty1) >= 0 && MAX(ty0, ty1) < th) {
 					bool white = (mr == 255 && mg == 255 && mb == 255 && ma == 255);
+					g_perf.px_copy += (uint64_t)nx * ny;
+					if (white && dx > 0 && tex && tex->opaque) { // opaque and unmodulated: whole rows are copied as they are
+						for (int j = 0; j < ny; j++) _row_copy(pix + (size_t)(cy0 + j) * w + cx0, tpx + (size_t)(ty0 + dy * j) * tw + tx0, nx);
+						return;
+					}
 					for (int j = 0; j < ny; j++) {
 						uint32_t *row = pix + (size_t)(cy0 + j) * w + cx0;
 						const uint32_t *srow = tpx + (size_t)(ty0 + dy * j) * tw + tx0;
@@ -1122,6 +1240,18 @@ struct Draw {
 			}
 		}
 
+		g_perf.px_gen += (uint64_t)nx * ny;
+		{
+			float rx = (su1 - su0) / W, ry = (sv1 - sv0) / H;
+			if (rx < 0) rx = -rx;
+			if (ry < 0) ry = -ry;
+			if (rx > 2.99f && rx < 3.01f && ry > 2.99f && ry < 3.01f) g_perf.px_gen_k3 += (uint64_t)nx * ny;
+			static int shown = 0;
+			if (g_perf_on && getenv("PT_BIGRECTS") && nx * ny > 20000 && shown < 400) {
+				shown++;
+				fprintf(stderr, "pt: bigrect opaque=%d wrap=%d %dx%d at %d,%d  tex %dx%d  su %.2f..%.2f sv %.2f..%.2f  ratio %.3f,%.3f mod %.2f,%.2f,%.2f,%.2f\n", tex ? (int)tex->opaque : -1, (int)wrap, nx, ny, cx0, cy0, tw, th, su0, su1, sv0, sv1, rx, ry, mod.r, mod.g, mod.b, mod.a);
+			}
+		}
 		static Vector<int> xs_v, ys_v;
 		if (xs_v.size() < nx) xs_v.resize(nx);
 		if (ys_v.size() < ny) ys_v.resize(ny);
@@ -1139,6 +1269,56 @@ struct Draw {
 			ys[j] = _texel(f, swap_uv ? tw : th);
 		}
 		bool white = (mr == 255 && mg == 255 && mb == 255 && ma == 255);
+		if (white && !swap_uv && tex && tex->row_kind) {
+			// Unmodulated: rows of the texture are either all opaque (copied as they are), all clear (nothing to do) or mixed
+			// (pixel by pixel below). A row that takes the same opaque texture row as the one above (magnified art) is a copy of
+			// it. Alpha of the target is not used by anything for opaque pixels.
+			static bool check = getenv("PT_CHECKFAST") != NULL;
+			const uint8_t *rk = tex->row_kind;
+			const uint32_t *prev_dst = NULL;
+			int prev_sy = -1;
+			for (int j = 0; j < ny; j++) {
+				uint32_t *row = pix + (size_t)(cy0 + j) * w + cx0;
+				int sy = ys[j];
+				const uint32_t *srow = tpx + (size_t)sy * tw;
+				if (rk[sy] == 2) {
+					if (prev_dst && sy == prev_sy) {
+						_row_copy(row, prev_dst, nx);
+					} else {
+						_row_gather(row, srow, xs, nx);
+					}
+					if (check) {
+						for (int i = 0; i < nx; i++) {
+							if (row[i] != srow[xs[i]]) {
+								fprintf(stderr, "pt: CHECKFAST mismatch\n");
+								break;
+							}
+						}
+					}
+					prev_dst = row;
+					prev_sy = sy;
+					g_perf.px_fast += nx;
+					continue;
+				}
+				prev_dst = NULL;
+				if (rk[sy] == 0) continue;
+				for (int i = 0; i < nx; i++) {
+					if (!(i & 7)) {
+						SW_PFR(row + i + 16);
+						SW_PFR(srow + xs[MIN(i + 16, nx - 1)]);
+					}
+					uint32_t t = srow[xs[i]];
+					uint32_t a = t >> 24;
+					if (a == 0) continue;
+					if (a == 255) {
+						row[i] = transparent ? t : ((row[i] & 0xff000000u) | (t & 0x00ffffffu));
+					} else {
+						row[i] = _blend(row[i], PX_R(t), PX_G(t), PX_B(t), (int)a, transparent);
+					}
+				}
+			}
+			return;
+		}
 		for (int j = 0; j < ny; j++) {
 			uint32_t *row = pix + (size_t)(cy0 + j) * w + cx0;
 			for (int i = 0; i < nx; i++) {
@@ -2128,8 +2308,8 @@ static _FORCE_INLINE_ bool _only_triangles(const RasterizerCanvas::Item::Command
 
 static void _fill(uint32_t *pix, int w, const SWClip &r, uint32_t px) {
 	for (int y = r.y0; y < r.y1; y++) {
-		uint32_t *p = pix + (size_t)y * w + r.x0, *end = p + (r.x1 - r.x0);
-		while (p < end) *p++ = px;
+		uint32_t *p = pix + (size_t)y * w + r.x0;
+		_row_fill(p, p + (r.x1 - r.x0), px);
 	}
 }
 
@@ -2298,6 +2478,7 @@ void RasterizerSW::take_perf(uint64_t &r_render_us, uint32_t &r_renders, uint64_
 	if (r_renders == 0xdeadbeef) {}
 	if (g_perf.renders && (getenv("PT_PERF") || getenv("PT_MEMLOG"))) {
 		fprintf(stderr, "pt: draw/frame: items-cmds line %u rect %u nine %u prim %u poly %u mm %u | rect-path %llu rects %llu px | tri-path %llu tris %llu bbox-px\n", g_perf.cmds[0] / g_perf.renders, g_perf.cmds[2] / g_perf.renders, g_perf.cmds[3] / g_perf.renders, g_perf.cmds[4] / g_perf.renders, g_perf.cmds[5] / g_perf.renders, g_perf.cmds[7] / g_perf.renders, (unsigned long long)(g_perf.rect_n / g_perf.renders), (unsigned long long)(g_perf.rect_px / g_perf.renders), (unsigned long long)(g_perf.tri_n / g_perf.renders), (unsigned long long)(g_perf.tri_px / g_perf.renders));
+		fprintf(stderr, "pt: draw/paths: solid %llu copy %llu general %llu (of which exact 3x minify %llu, opaque fast %llu) px/frame\n", (unsigned long long)(g_perf.px_solid / g_perf.renders), (unsigned long long)(g_perf.px_copy / g_perf.renders), (unsigned long long)(g_perf.px_gen / g_perf.renders), (unsigned long long)(g_perf.px_gen_k3 / g_perf.renders), (unsigned long long)(g_perf.px_fast / g_perf.renders));
 		fprintf(stderr, "pt: draw/call: items %u (culled %u) rejected-rects %u | texture conversions %u = %llu us | rect fills %llu us | triangles %llu us | %u frames, redrawn %u%% of the pixels\n", g_perf.items / g_perf.renders, g_perf.items_culled / g_perf.renders, g_perf.rejected / g_perf.renders, g_perf_tex_n, (unsigned long long)g_perf_tex_us, (unsigned long long)g_perf.rect_us, (unsigned long long)g_perf.tri_us, g_perf.renders, (unsigned)(g_perf_total_px ? g_perf_dirty_px * 100 / g_perf_total_px : 0));
 	}
 	memset(g_perf.cmds, 0, sizeof(g_perf.cmds));
@@ -2307,6 +2488,7 @@ void RasterizerSW::take_perf(uint64_t &r_render_us, uint32_t &r_renders, uint64_
 	g_perf_tex_us = 0;
 	g_perf_tex_n = 0;
 	g_perf.rect_px = g_perf.tri_px = g_perf.rect_n = g_perf.tri_n = 0;
+	g_perf.px_solid = g_perf.px_copy = g_perf.px_gen = g_perf.px_gen_k3 = g_perf.px_fast = 0;
 	r_render_us = g_perf.render_us;
 	r_renders = g_perf.renders;
 	r_blit_us = g_perf.blit_us;
@@ -2451,6 +2633,23 @@ static void _blit_area(const SWRenderTarget *rt, const SWClip &a, int k, int fx_
 				left--;
 			}
 			uint32_t *pair = (uint32_t *)drow; // two pixels per write (little endian)
+			// up to a 32-byte line of the frame (16 pixels), then whole lines: prepared for store, the source read ahead
+			for (; left >= 2 && ((uintptr_t)pair & 31); left -= 2, srow += 2) *pair++ = (uint32_t)_rgb565(srow[0]) | ((uint32_t)_rgb565(srow[1]) << 16);
+			for (; left >= 16; left -= 16, srow += 16, pair += 8) {
+				if (left >= 80) SW_PREP(pair + 32); // that line holds the pixels 64..79 ahead: all of them must lie inside this span
+				SW_PFR(srow + 32);
+				SW_PFR(srow + 40);
+				SW_PFR(srow + 48);
+				SW_PFR(srow + 56);
+				pair[0] = (uint32_t)_rgb565(srow[0]) | ((uint32_t)_rgb565(srow[1]) << 16);
+				pair[1] = (uint32_t)_rgb565(srow[2]) | ((uint32_t)_rgb565(srow[3]) << 16);
+				pair[2] = (uint32_t)_rgb565(srow[4]) | ((uint32_t)_rgb565(srow[5]) << 16);
+				pair[3] = (uint32_t)_rgb565(srow[6]) | ((uint32_t)_rgb565(srow[7]) << 16);
+				pair[4] = (uint32_t)_rgb565(srow[8]) | ((uint32_t)_rgb565(srow[9]) << 16);
+				pair[5] = (uint32_t)_rgb565(srow[10]) | ((uint32_t)_rgb565(srow[11]) << 16);
+				pair[6] = (uint32_t)_rgb565(srow[12]) | ((uint32_t)_rgb565(srow[13]) << 16);
+				pair[7] = (uint32_t)_rgb565(srow[14]) | ((uint32_t)_rgb565(srow[15]) << 16);
+			}
 			for (; left >= 2; left -= 2, srow += 2) *pair++ = (uint32_t)_rgb565(srow[0]) | ((uint32_t)_rgb565(srow[1]) << 16);
 			if (left) *(uint16_t *)pair = _rgb565(*srow);
 			continue;

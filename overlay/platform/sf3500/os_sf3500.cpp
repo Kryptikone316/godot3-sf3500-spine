@@ -21,7 +21,9 @@
 #include "glue/hwdisp.hpp"
 #include "glue/joykey.hpp"
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,12 +68,39 @@ static KeyBind k_keys[32];
 static int k_key_count = 0;
 static unsigned int k_keyed_buttons = 0; // single buttons that send a key instead of a joypad button
 
+// Virtual mouse (keymap.ini, optional), for games that need a mouse pointer:
+//   mouse_hold=l1,r1     while any of these buttons is held, the D-pad moves a pointer and the pointer is drawn
+//   mouse_left=a         ... this button is the left mouse button (default a)
+//   mouse_right=b        ... this button is the right mouse button (default b)
+//   mouse_speed=480      top speed of the pointer in pixels per second of the window (default 480)
+// While the pointer is out, the hold, D-pad and click buttons do not reach the game as joypad buttons or keys. Releasing the
+// hold button removes the pointer.
+static unsigned int k_mouse_hold = 0, k_mouse_left = 0, k_mouse_right = 0;
+static float k_mouse_speed = 480.0f;
+
+static const struct {
+	const char *name;
+	int jk;
+} k_button_names[] = { { "a", JK_A }, { "b", JK_B }, { "x", JK_X }, { "y", JK_Y }, { "l1", JK_L1 }, { "r1", JK_R1 }, { "l2", JK_L2 }, { "r2", JK_R2 },
+	{ "start", JK_START }, { "select", JK_SELECT }, { "up", JK_UP }, { "down", JK_DOWN }, { "left", JK_LEFT }, { "right", JK_RIGHT } };
+
+static unsigned int _button_mask(const String &list) { // "l1,r1" -> bits, 0 when a name is unknown
+	Vector<String> parts = list.to_lower().split(",");
+	unsigned int mask = 0;
+	for (int i = 0; i < parts.size(); i++) {
+		bool found = false;
+		for (unsigned n = 0; n < sizeof(k_button_names) / sizeof(k_button_names[0]); n++) {
+			if (parts[i].strip_edges() == k_button_names[n].name) {
+				mask |= 1u << k_button_names[n].jk;
+				found = true;
+			}
+		}
+		if (!found) return 0;
+	}
+	return mask;
+}
+
 static void _load_keymap() {
-	static const struct {
-		const char *name;
-		int jk;
-	} names[] = { { "a", JK_A }, { "b", JK_B }, { "x", JK_X }, { "y", JK_Y }, { "l1", JK_L1 }, { "r1", JK_R1 }, { "l2", JK_L2 }, { "r2", JK_R2 },
-		{ "start", JK_START }, { "select", JK_SELECT }, { "up", JK_UP }, { "down", JK_DOWN }, { "left", JK_LEFT }, { "right", JK_RIGHT } };
 	FILE *f = fopen("keymap.ini", "r");
 	if (!f) return;
 	char line[128];
@@ -80,15 +109,25 @@ static void _load_keymap() {
 		if (l.empty() || l.begins_with("#")) continue;
 		int eq = l.find("=");
 		if (eq <= 0) continue;
+		if (l.begins_with("mouse_")) {
+			String mk = l.substr(0, eq).strip_edges().to_lower();
+			String mv = l.substr(eq + 1, l.length() - eq - 1).strip_edges();
+			if (mk == "mouse_hold") k_mouse_hold = _button_mask(mv);
+			else if (mk == "mouse_left") k_mouse_left = _button_mask(mv);
+			else if (mk == "mouse_right") k_mouse_right = _button_mask(mv);
+			else if (mk == "mouse_speed") k_mouse_speed = MAX(60, mv.to_int());
+			else fprintf(stderr, "pt: keymap.ini: line ignored: %s\n", l.utf8().get_data());
+			continue;
+		}
 		Vector<String> buttons = l.substr(0, eq).strip_edges().to_lower().split("+");
 		String key = l.substr(eq + 1, l.length() - eq - 1).strip_edges();
 		unsigned int mask = 0;
 		bool ok = true;
 		for (int i = 0; i < buttons.size(); i++) {
 			bool found = false;
-			for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
-				if (buttons[i].strip_edges() == names[n].name) {
-					mask |= 1u << names[n].jk;
+			for (unsigned n = 0; n < sizeof(k_button_names) / sizeof(k_button_names[0]); n++) {
+				if (buttons[i].strip_edges() == k_button_names[n].name) {
+					mask |= 1u << k_button_names[n].jk;
 					found = true;
 				}
 			}
@@ -105,13 +144,29 @@ static void _load_keymap() {
 		if (buttons.size() == 1) k_keyed_buttons |= mask;
 	}
 	fclose(f);
-	fprintf(stderr, "pt: keymap.ini: %d key bindings\n", k_key_count);
+	if (k_mouse_hold) {
+		if (!k_mouse_left) k_mouse_left = 1u << JK_A;
+		if (!k_mouse_right) k_mouse_right = 1u << JK_B;
+	}
+	fprintf(stderr, "pt: keymap.ini: %d key bindings%s\n", k_key_count, k_mouse_hold ? ", virtual mouse" : "");
 }
 
 
 // ---------------------------------------------------------------------------
 // diagnostics: stage markers and a memory line every 2 s on stderr (the launcher's log.txt). A hard lock
 // of the device leaves nothing else to go on.
+extern uint32_t pt_audio_peak;
+
+// the device's volume byte (0 = muted), the same one the system's volume keys change; -1 when it cannot be read
+static int _device_volume() {
+	int fd = open("/dev/sndC0i2so", O_RDONLY);
+	if (fd < 0) return -1;
+	unsigned char v = 0;
+	int r = ioctl(fd, 0x4001080c, &v);
+	close(fd);
+	return r < 0 ? -1 : (int)v;
+}
+
 static void _read_status(long &rss, long &anon, long &file) {
 	rss = anon = file = -1;
 	FILE *f = fopen("/proc/self/status", "r");
@@ -169,7 +224,7 @@ static void *_memlog_thread(void *) {
 		if (++tick % 20 == 0) {
 			long rss, anon, file;
 			_read_status(rss, anon, file);
-			fprintf(stderr, "pt: mem rss %ld kB anon %ld kB file %ld kB | MemFree %ld kB MemAvailable %ld kB\n", rss, anon, file, _meminfo("MemFree:"), avail);
+			fprintf(stderr, "pt: mem rss %ld kB anon %ld kB file %ld kB | MemFree %ld kB MemAvailable %ld kB | device volume %d\n", rss, anon, file, _meminfo("MemFree:"), avail, _device_volume());
 			fflush(stderr);
 		}
 	}
@@ -330,6 +385,13 @@ Error OS_SF3500::initialize(const VideoMode &p_desired, int p_video_driver, int 
 	}
 	current_videomode.width = base_w * scale;
 	current_videomode.height = base_h * scale;
+	if (base_w > frame_w || base_h > frame_h) {
+		// the game's base size is bigger than the frame (a 1920x1080 project, say): shrink the window to fit with the
+		// same aspect; the project's stretch mode then scales the game down to it (1920x1080 -> 640x360 is exactly 1/3)
+		float fit = MIN((float)frame_w / base_w, (float)frame_h / base_h);
+		current_videomode.width = MAX(1, (int)(base_w * fit + 0.5f));
+		current_videomode.height = MAX(1, (int)(base_h * fit + 0.5f));
+	}
 	current_videomode.fullscreen = true;
 	current_videomode.resizable = false;
 
@@ -492,6 +554,7 @@ void OS_SF3500::_capture_write() {
 	capture_left = 0;
 }
 
+static bool _cursor_visible();
 static uint64_t g_present_us = 0, g_present_max_us = 0;
 static uint32_t g_presents = 0;
 
@@ -499,6 +562,8 @@ void OS_SF3500::swap_buffers() {
 	int w, h;
 	const uint16_t *px = RasterizerSW::get_frame(w, h);
 	if (capture_enabled && px) _capture_frame(px, w, h);
+	bool cursor = px && _cursor_visible();
+	if (cursor) _cursor_draw((uint16_t *)px, w, h);
 	uint64_t t0 = get_ticks_usec();
 	if (px && hwdisp_active()) {
 		hwdisp_present(px, w, h, w * 2);
@@ -508,6 +573,7 @@ void OS_SF3500::swap_buffers() {
 	if (d > g_present_max_us) g_present_max_us = d;
 	g_presents++;
 	RasterizerSW::frame_presented();
+	if (cursor) _cursor_restore((uint16_t *)px, w, h);
 }
 
 String OS_SF3500::get_name() const {
@@ -535,6 +601,132 @@ void OS_SF3500::_poll_pad() {
 	_apply_pad(now);
 }
 
+// ---- virtual mouse -------------------------------------------------------------------------------------------------
+static float g_cx = -1, g_cy = 0; // pointer position in window pixels
+static bool g_cursor_on = false;
+static unsigned int g_cursor_btn = 0; // 1 = left, 2 = right, as pressed now
+static unsigned int g_sticky = 0; // buttons the pointer took: they stay hidden from the game until released
+static uint64_t g_cursor_us = 0;
+static float g_cursor_held = 0; // seconds a direction has been held (the pointer speeds up)
+static bool _cursor_visible() { return g_cursor_on; }
+
+// Takes the raw pad state, runs the pointer, returns what the game is to see.
+unsigned int OS_SF3500::_mouse_filter(unsigned int now) {
+	if (!k_mouse_hold) return now;
+	uint64_t t = get_ticks_usec();
+	float dt = g_cursor_us ? (t - g_cursor_us) / 1000000.0f : 0.0f;
+	g_cursor_us = t;
+	if (dt > 0.1f) dt = 0.1f;
+	const unsigned int dpad = (1u << JK_UP) | (1u << JK_DOWN) | (1u << JK_LEFT) | (1u << JK_RIGHT);
+	bool active = (now & k_mouse_hold) != 0;
+	Size2 win = get_window_size();
+	if (active) {
+		if (!g_cursor_on) {
+			g_cursor_on = true;
+			if (g_cx < 0) {
+				g_cx = win.x / 2;
+				g_cy = win.y / 2;
+			}
+			Ref<InputEventMouseMotion> mm;
+			mm.instance();
+			mm->set_position(Point2(g_cx, g_cy));
+			mm->set_global_position(Point2(g_cx, g_cy));
+			input->parse_input_event(mm);
+		}
+		g_sticky |= now & (k_mouse_hold | dpad | k_mouse_left | k_mouse_right);
+		int dx = ((now >> JK_RIGHT) & 1) - ((now >> JK_LEFT) & 1);
+		int dy = ((now >> JK_DOWN) & 1) - ((now >> JK_UP) & 1);
+		if (dx || dy) {
+			g_cursor_held += dt;
+			float f = g_cursor_held / 0.6f;
+			float speed = 90.0f + (k_mouse_speed - 90.0f) * (f > 1 ? 1 : f);
+			float step = speed * dt;
+			if (dx && dy) step *= 0.7071f;
+			float nx = CLAMP(g_cx + dx * step, 0, win.x - 1), ny = CLAMP(g_cy + dy * step, 0, win.y - 1);
+			if (nx != g_cx || ny != g_cy) {
+				Ref<InputEventMouseMotion> mm;
+				mm.instance();
+				mm->set_position(Point2(nx, ny));
+				mm->set_global_position(Point2(nx, ny));
+				mm->set_relative(Vector2(nx - g_cx, ny - g_cy));
+				mm->set_button_mask(g_cursor_btn);
+				g_cx = nx;
+				g_cy = ny;
+				input->parse_input_event(mm);
+			}
+		} else {
+			g_cursor_held = 0;
+		}
+		unsigned int want = ((now & k_mouse_left) ? 1 : 0) | ((now & k_mouse_right) ? 2 : 0);
+		for (int b = 0; b < 2; b++) {
+			unsigned int bit = 1u << b;
+			if ((want ^ g_cursor_btn) & bit) {
+				g_cursor_btn = (g_cursor_btn & ~bit) | (want & bit);
+				Ref<InputEventMouseButton> mb;
+				mb.instance();
+				mb->set_position(Point2(g_cx, g_cy));
+				mb->set_global_position(Point2(g_cx, g_cy));
+				mb->set_button_index(b + 1);
+				mb->set_pressed((want & bit) != 0);
+				mb->set_button_mask(g_cursor_btn);
+				input->parse_input_event(mb);
+			}
+		}
+	} else if (g_cursor_on) {
+		for (int b = 0; b < 2; b++) {
+			unsigned int bit = 1u << b;
+			if (g_cursor_btn & bit) {
+				g_cursor_btn &= ~bit;
+				Ref<InputEventMouseButton> mb;
+				mb.instance();
+				mb->set_position(Point2(g_cx, g_cy));
+				mb->set_global_position(Point2(g_cx, g_cy));
+				mb->set_button_index(b + 1);
+				mb->set_pressed(false);
+				mb->set_button_mask(g_cursor_btn);
+				input->parse_input_event(mb);
+			}
+		}
+		g_cursor_on = false;
+		g_cursor_held = 0;
+	}
+	g_sticky &= now;
+	return now & ~g_sticky;
+}
+
+// the pointer is drawn into the frame just for the time of the hand-over (the renderer keeps its frame between draws)
+static const char *k_arrow[16] = {
+	"X          ", "XX         ", "XoX        ", "XooX       ", "XoooX      ", "XooooX     ", "XoooooX    ", "XooooooX   ",
+	"XoooooooX  ", "XooooooooX ", "XoooooXXXXX", "XooXooX    ", "XoX XooX   ", "XX  XooX   ", "X    XooX  ", "     XXX   "
+};
+static uint16_t g_under[16 * 11];
+static int g_under_x, g_under_y;
+
+void OS_SF3500::_cursor_draw(uint16_t *fb, int w, int h) {
+	g_under_x = (int)(g_cx * w / get_window_size().x);
+	g_under_y = (int)(g_cy * h / get_window_size().y);
+	for (int y = 0; y < 16; y++) {
+		for (int x = 0; x < 11; x++) {
+			int px = g_under_x + x, py = g_under_y + y;
+			if (px >= w || py >= h) continue;
+			g_under[y * 11 + x] = fb[py * w + px];
+			char c = k_arrow[y][x];
+			if (c == 'X') fb[py * w + px] = 0x0000;
+			else if (c == 'o') fb[py * w + px] = 0xFFFF;
+		}
+	}
+}
+
+void OS_SF3500::_cursor_restore(uint16_t *fb, int w, int h) {
+	for (int y = 0; y < 16; y++) {
+		for (int x = 0; x < 11; x++) {
+			int px = g_under_x + x, py = g_under_y + y;
+			if (px >= w || py >= h) continue;
+			if (k_arrow[y][x] != ' ') fb[py * w + px] = g_under[y * 11 + x];
+		}
+	}
+}
+
 void OS_SF3500::_apply_pad(unsigned int now) {
 
 	if (capture_enabled) {
@@ -542,6 +734,7 @@ void OS_SF3500::_apply_pad(unsigned int now) {
 		if (combo && !capture_prev_combo) _capture_begin();
 		capture_prev_combo = combo;
 	}
+	now = _mouse_filter(now);
 	unsigned int changed = now ^ pad_prev;
 	if (!changed) return;
 	for (unsigned i = 0; i < sizeof(k_pad_map) / sizeof(k_pad_map[0]); i++) {
@@ -551,9 +744,16 @@ void OS_SF3500::_apply_pad(unsigned int now) {
 		}
 	}
 	for (int i = 0; i < k_key_count; i++) {
-		bool was = (pad_prev & k_keys[i].mask) == k_keys[i].mask;
-		bool is = (now & k_keys[i].mask) == k_keys[i].mask;
-		if (was == is) continue;
+		// Several buttons may send the same key. The key is down while any of them is held: pressing a second button
+		// does not press it again (a title screen's "press any key" would run twice), letting go of one does not release it.
+		bool first = true, was = false, is = false;
+		for (int j = 0; j < k_key_count; j++) {
+			if (k_keys[j].scancode != k_keys[i].scancode) continue;
+			if (j < i) first = false;
+			was = was || (pad_prev & k_keys[j].mask) == k_keys[j].mask;
+			is = is || (now & k_keys[j].mask) == k_keys[j].mask;
+		}
+		if (!first || was == is) continue;
 		Ref<InputEventKey> ev;
 		ev.instance();
 		ev->set_scancode(k_keys[i].scancode);
@@ -575,7 +775,8 @@ void OS_SF3500::_scripted_pad() {
 		parsed = true;
 		parts = get_environment("PT_PAD").split(",");
 	}
-	unsigned int now = pad_prev;
+	static unsigned int script_now = 0; // the scripted state itself (pad_prev holds what the game was shown)
+	unsigned int now = script_now;
 	for (int i = 0; i < parts.size(); i++) {
 		Vector<String> kv = parts[i].split(":");
 		if (kv.size() == 2 && (uint64_t)kv[0].to_int() <= get_ticks_msec() && (uint64_t)kv[0].to_int() > last_script_ms) {
@@ -583,6 +784,7 @@ void OS_SF3500::_scripted_pad() {
 		}
 	}
 	last_script_ms = get_ticks_msec();
+	script_now = now;
 	if ((now & (1u << JK_SELECT)) && (now & (1u << JK_START))) {
 		force_quit = true;
 		return;
@@ -765,7 +967,8 @@ void OS_SF3500::run() {
 				uint32_t ch, un, dr, fi;
 				uint64_t av, mx;
 				AudioDriverSF3500::take_stats(ch, av, mx, un, dr, fi);
-				fprintf(stderr, "pt: audio %u chunks/s, mix %llu us avg %llu max per 10 ms chunk, ring fill %u frames, underruns %u dropped %u (totals)\n", ch, (unsigned long long)av, (unsigned long long)mx, fi, un, dr);
+				fprintf(stderr, "pt: audio %u chunks/s, mix %llu us avg %llu max per 10 ms chunk, ring fill %u frames, underruns %u dropped %u (totals), peak %u of 32767\n", ch, (unsigned long long)av, (unsigned long long)mx, fi, un, dr, pt_audio_peak);
+				pt_audio_peak = 0;
 			}
 			it_sum = it_max = 0;
 			its = 0;

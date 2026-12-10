@@ -136,6 +136,16 @@ public:
 				limit->scene = o.path;
 				limit->max = MAX(1, (int)o.value);
 				limits.push_back(limit);
+			} else if (o.path.begins_with("res://") && o.path.find("::") < 0) {
+				// a property of a resource (a font's size, a style box's margin): "res://gui/font.tres : size = 40". The resource
+				// is loaded now and kept, so every scene that asks for it gets this one.
+				RES r = ResourceLoader::exists(o.path) ? ResourceLoader::load(o.path) : RES();
+				if (r.is_valid()) {
+					r->set(o.property, o.value);
+					kept.push_back(r);
+				} else {
+					fprintf(stderr, "pt: %s: resource not found: %s\n", p_file, o.path.utf8().get_data());
+				}
 			} else if (o.path.begins_with("res://") && o.path.find("::") > 0) {
 				ChildOverride c;
 				c.scene = o.path.substr(0, o.path.find("::"));
